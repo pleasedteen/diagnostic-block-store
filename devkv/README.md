@@ -1,19 +1,23 @@
 # devkv — local key/value service for binary diagnostic blocks
 
 A crash-safe, append-only key/value store for ordered device keys holding binary
-diagnostic blocks. It supports multi-key atomic batches, named snapshots, and
-online compaction that reclaims old data without stopping clients.
+diagnostic blocks. It supports multi-key atomic batches, named snapshots,
+writable diagnostic branches forked from a snapshot, and online compaction that
+reclaims old data without stopping clients.
 
 * TypeScript, Node.js ≥ 22 (uses `node:zlib` `crc32`; no runtime dependencies).
 * Optional local HTTP JSON/binary API (`src/server.ts`).
 * One command replays the acceptance workload in both "normal" and
   "hard-killed" modes and prints readback results and limit judgements.
+* A second replay (`npm run branch-replay`) drives the branch feature through
+  its own hard-kill and 56 MiB disk-budget acceptance scenario.
 
 ```
 npm install
 npm run build
-npm test                    # unit + crash + concurrency tests
+npm test                    # unit + crash + concurrency + branch tests
 npm run replay              # full acceptance replay (both scenarios)
+npm run branch-replay       # diagnostic-branch acceptance replay (hard kill + 56 MiB)
 npm run replay -- --scale 1/16 --mode crash   # quick rehearsal
 npm run serve               # HTTP API on 127.0.0.1:7070, data in ./data
 ```
@@ -29,7 +33,9 @@ npm run serve               # HTTP API on 127.0.0.1:7070, data in ./data
 | Write ack means durable | The API responds only after the batch bytes and a state update are fsynced (with `fsync` enabled, the default). |
 | Same batch may clear a range and re-write part of it | Operations get increasing sequence numbers in batch order (clears, then deletes, then puts). The later put wins for the same key. |
 | Named snapshots keep their creation view | A snapshot is a retention point (a sequence number). The index keeps every version visible at some retention point, so snapshots never copy data and compaction cannot change them. |
-| Background cleanup reclaims what neither the current view nor any snapshot can see | Compaction rewrites exactly the versions some retention point observes, then atomically swaps the live file set. Everything else is dropped. |
+| Writable branches fork a snapshot and stay independent of it | A branch stores the snapshot's sequence number (`forkSeq`) plus its own branch id and head. It reads mainline records up to the fork and its own tagged records. Deleting the snapshot, or re-taking one with the same name, never changes the branch. |
+| Mainline and branches share bytes, then diverge cheaply | Every record names its owning branch id (0 = mainline). All views share one segment pool, so a branch fork copies nothing; only the versions a view actually changes are stored. |
+| Background cleanup reclaims what no view can see | Compaction rewrites exactly the versions the mainline, a snapshot, or a branch head observes, then atomically swaps the live file set. Everything else is dropped. |
 | Clients keep working during cleanup | Compaction is seal → copy (no lock) → swap (short lock). Reads and writes run throughout; the tail segment is carried across the swap. |
 | Crash during cleanup loses nothing acknowledged | Each step publishes by atomically replacing `state.json`. Before it, only unreferenced files exist (deleted on recovery); after it, the complete output set is live. |
 | A partially persisted, unacknowledged batch leaves no trace | Its frames have no COMMIT frame, so readers never see them and recovery truncates them. A torn frame fails CRC and looks like EOF. |
@@ -54,8 +60,37 @@ A read is evaluated at a **sequence number** `R`:
 * A snapshot stores one `R`. The current view is `R = current seq`.
 
 This is what makes snapshots free and compaction exact: the in-memory index
-holds, per key, exactly the versions that some retention point (a snapshot, or
-"now") selects. Compaction rewrites those and nothing else.
+holds, per key, exactly the versions that some retention point (a snapshot, a
+branch head, or "now") selects. Compaction rewrites those and nothing else.
+
+### Branches
+
+A **branch** is a writable view forked from a named snapshot. It records the
+snapshot's mainline sequence number as its `forkSeq`, a stable branch id, and
+its own head sequence. Every record on disk carries a `branch` field (0 for the
+mainline); a branch read at its head accepts:
+
+* mainline records (`branch = 0`) with `seq ≤ forkSeq`, and
+* its own records with `seq ≤ headSeq`.
+
+Mainline records past the fork and the records of every other branch are
+invisible to it, so the mainline and any number of branches can batch writes,
+clear ranges, and re-write keys independently. Consequences worth relying on:
+
+* **Forking copies no data.** The branch is just metadata plus a view selector;
+  it reads the same segments the mainline does.
+* **The snapshot's lifecycle cannot change the branch.** The fork point is the
+  stored `forkSeq`, not the snapshot name. Deleting the source snapshot, or
+  creating a new snapshot with the same name, leaves the branch's data intact.
+* **One global clock.** Batch ids and sequence numbers are shared across views,
+  so a branch batch uses the exact same append/fsync/COMMIT crash machinery and
+  ordering rules as a mainline batch.
+* **Retention is view-aware.** The index and compaction keep a version only if
+  the mainline "now", a snapshot, or some branch head observes it. Shared
+  fork-point bytes are therefore stored once even after the mainline and the
+  branch have both rewritten the same keys; dropping a branch makes its private
+  records reclaimable on the next compaction.
+
 
 ---
 
@@ -65,7 +100,7 @@ One directory contains:
 
 ```
 state.json                 atomic manifest: live segments, active segment,
-                           snapshots, next batch id
+                           snapshots, branches, next batch/branch ids
 seg-00000001.dat ...       immutable segments plus one growing tail
 ```
 
@@ -74,7 +109,7 @@ seg-00000001.dat ...       immutable segments plus one growing tail
 ### Segment
 
 ```
-header frame   MAGIC "DEVKV001" (8) | CRC32(MAGIC) (u32)
+header frame   MAGIC "DEVKV002" (8) | CRC32(MAGIC) (u32)
 frames         KIND(u8) | LEN(u32) | CRC32(KIND,LEN,payload) (u32) | payload
 ```
 
@@ -83,8 +118,9 @@ frames         KIND(u8) | LEN(u32) | CRC32(KIND,LEN,payload) (u32) | payload
   batchId(u32) | count(u32)
   | firstKeyLen(u16) | firstKey | lastKeyLen(u16) | lastKey
   | zero padding to a fixed prefix | record*
-  record = seq(u32) | flags(u8) | keyLen(u16) | key | valueLen(u32) | value
+  record = seq(u32) | branch(u32) | flags(u8) | keyLen(u16) | key | valueLen(u32) | value
   ```
+  `branch` is 0 for mainline records and the branch id for branch records.
   Bit 0 of `flags` marks a tombstone. Records are sorted by `(key, seq)`. The
   first/last key in the fixed prefix lets a range scan skip a frame without
   reading its records.
@@ -142,18 +178,25 @@ raw bytes in the binary batch format.
 | Method & path | Body / query | Response |
 | --- | --- | --- |
 | `GET /health` | – | `{ok, seq, compacting}` |
-| `GET /stats` | – | `{seq, snapshots[], bytes, reclaimableBytes, compacting, lastCompaction}` |
-| `POST /batch` | binary or JSON batch (below) | `{batch, seq, put, deleted, bytes}` |
-| `GET /get` | `?keys=a,b,c&snapshot=name` | `{results:[{key, value\|null}]}` |
-| `POST /get` | `{"keys":[...], "snapshot":"name"?}` | same |
-| `GET /scan` | `?from=&to=&limit=&snapshot=` (`to` exclusive, optional) | `{results:[{key,size,value}]}` |
+| `GET /stats` | – | `{seq, snapshots[], branches[], bytes, reclaimableBytes, compacting, lastCompaction}` |
+| `POST /batch` | binary or JSON batch (below); add `?branch=name` for a branch write | `{batch, seq, branch, put, deleted, bytes}` |
+| `GET /get` | `?keys=a,b,c&snapshot=name` **or** `&branch=name` | `{results:[{key, value\|null}]}` |
+| `POST /get` | `{"keys":[...], "snapshot":"name"?}` or `{"branch":"name"}` | same |
+| `GET /scan` | `?from=&to=&limit=&snapshot=` or `&branch=` (`to` exclusive, optional) | `{results:[{key,size,value}]}` |
 | `POST /snapshot` | `{"name":"..."}` or `?name=` | `{name, seq, createdAt}` |
 | `GET /snapshots` | – | `{snapshots:[{name,seq,createdAt}]}` |
 | `DELETE /snapshot` | `?name=` | `{dropped}` |
+| `POST /branch` | `{"name":"...","snapshot":"..."}` or `?name=&snapshot=` | `{name, id, forkSeq, headSeq, source, createdAt}` |
+| `GET /branches` | – | `{branches:[{name,id,forkSeq,headSeq,source,createdAt}]}` |
+| `DELETE /branch` | `?name=` | `{dropped}` |
 | `POST /compact` | – | compaction report |
 
-Errors: `{error, message}` with 400 (bad request), 404 (unknown snapshot/route),
-409 (snapshot exists), 413 (body too large), 500 (corruption/internal),
+Reads accept either `snapshot` or `branch` (never both); with neither, they
+read the current mainline view. Branch and snapshot names share one namespace
+and use letters, digits, dot, dash and underscore.
+
+Errors: `{error, message}` with 400 (bad request), 404 (unknown snapshot/branch/
+route), 409 (name exists), 413 (body too large), 500 (corruption/internal),
 503 (closed).
 
 ### Binary batch body
@@ -195,9 +238,23 @@ const rows = await store.get(['dev/a'], undefined);       // current view
 const snap = await store.snapshot('audit-1');
 const old = await store.get(['dev/a'], 'audit-1');         // snapshot view
 const page = await store.scan('dev/', 'dev/z', 100, 'audit-1');
-await store.compact();                                     // online
+
+// Fork a writable diagnostic branch from the snapshot.
+const branch = await store.createBranch('diag', 'audit-1');
+await store.writeBatch(
+  { clear: [{ from: 'dev/b', to: 'dev/c' }], put: [{ key: 'dev/b', value: Buffer.from('B*') }] },
+  'diag',
+);
+const branchRows = await store.get(['dev/a', 'dev/b'], undefined, 'diag'); // branch view
+await store.dropSnapshot('audit-1');   // the branch keeps its data regardless
+await store.compact();                 // online; branch and mainline stay readable
 await store.close();
 ```
+
+Reads take an optional snapshot name then an optional branch name
+(`get(keys, snapshot?, branch?)`, `scan(..., snapshot?, branch?)`); supply at
+most one. `writeBatch(req, branchName?)` writes to the mainline by default or to
+the named branch.
 
 `StoreOptions`: `segmentBytes` (default 32 MiB), `maxFramePayload` (default
 4 MiB), `fsync` (default true), `autoCompact` (default true),
@@ -251,23 +308,60 @@ reclaiming all superseded versions while keeping every snapshot view intact.
 
 ---
 
-## 8. Tests
+## 8. Branch acceptance replay
+
+`npm run branch-replay` runs the diagnostic-branch scenario in real child
+processes (so the hard kill is genuine):
+
+1. Write **48 MiB** of incompressible data (1024 keys × 48 KiB) and snapshot it
+   as `fork-point`.
+2. Fork a writable branch `diag` from that snapshot.
+3. The mainline rewrites a contiguous **16 MiB** interval (341 keys) in one
+   batch; in the same step the branch clears that same interval and writes
+   **1 MiB** back (22 keys) in its own batch. Both batches are fully
+   acknowledged.
+4. The storage process is `SIGKILL`ed right after the last ack; a torn,
+   uncommitted batch is appended to the tail. A fresh process must reopen and
+   read back **both complete views** (all 1024 keys in the mainline and all
+   1024 in the branch).
+5. The source snapshot is deleted (and a same-named one re-taken to prove the
+   branch is unaffected); with writes paused, compaction settles and the whole
+   storage directory is measured.
+
+Judged limits and observed result:
+
+* every mainline and branch key reads back correctly after the hard kill;
+* the branch view is unchanged after the snapshot is deleted and re-created;
+* persisted bytes after settled compaction **≈ 49 MiB, limit 56 MiB**.
+
+The margin comes from view-aware retention: the 32 MiB of fork-point data the
+two views still share is stored once, alongside only the 16 MiB mainline
+rewrite and the 1 MiB branch write-back (plus frame/segment overhead).
+
+---
+
+## 9. Tests
 
 `npm test` covers:
 
 * batch atomicity, clear-then-rewrite, deletes, ordered scans;
 * snapshot stability across overwrites, compaction, and reopen;
+* branch forking, independent mainline/branch writes and clears, multi-branch
+  isolation, snapshot deletion/re-take stability, branch-head crash recovery,
+  branch compaction/dedup and branch-drop reclamation;
 * torn tail, persisted-but-uncommitted batch, half-written segment header,
   interrupted-compaction residue;
 * reads, snapshot reads, and writes completing while compaction runs;
 * tail rotation during compaction;
 * reads in flight across the compaction swap (file pinning);
 * automatic background maintenance;
-* the HTTP surface end to end.
+* the HTTP surface end to end, including the branch routes.
 
-## 9. Known limits
+## 10. Known limits
 
 * One writer process per directory; there is no multi-process coordination.
+* The on-disk format moved from `DEVKV001` to `DEVKV002` (records gained a
+  branch id); a store written by the older format must be re-created.
 * Compaction memory is bounded by the index (a fixed-size slot per retained
   version) plus one frame and one value, not by the dataset.
 * `POST /batch` bodies are capped at 64 MiB.

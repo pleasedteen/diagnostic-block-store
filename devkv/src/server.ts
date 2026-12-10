@@ -2,13 +2,16 @@
  * Local HTTP API.
  *
  *   GET  /health
- *   POST /batch                 varbinary body, see below
- *   GET  /get?keys=a,b&snapshot=s
- *   POST /get                   JSON {"keys":[...],"snapshot":"..."}; values base64
- *   GET  /scan?from=&to=&limit=&snapshot=
+ *   POST /batch                 varbinary body, see below; ?branch= for branch writes
+ *   GET  /get?keys=a,b&snapshot=s   or   &branch=br
+ *   POST /get                   JSON {"keys":[...],"snapshot":"..."} | {"branch":"..."}
+ *   GET  /scan?from=&to=&limit=&snapshot= | &branch=
  *   POST /snapshot              JSON {"name"}
  *   GET  /snapshots
  *   DELETE /snapshot?name=
+ *   POST /branch                JSON {"name","snapshot"}
+ *   GET  /branches
+ *   DELETE /branch?name=
  *   POST /compact
  *   GET  /stats
  *
@@ -143,6 +146,7 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
   const url = new URL(req.url ?? '/', 'http://localhost');
   const p = url.pathname;
   const snap = url.searchParams.get('snapshot') ?? undefined;
+  const branchQ = url.searchParams.get('branch') ?? undefined;
 
   if (req.method === 'GET' && p === '/health') {
     send(res, 200, { ok: true, seq: store.currentSeq(), compacting: store.isCompacting });
@@ -151,9 +155,11 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
 
   if (req.method === 'GET' && p === '/stats') {
     const snaps = store.listSnapshots();
+    const branches = store.listBranches();
     send(res, 200, {
       seq: store.currentSeq(),
       snapshots: snaps,
+      branches,
       bytes: store.totalBytesOnDisk(),
       reclaimableBytes: store.garbageBytes(),
       compacting: store.isCompacting,
@@ -167,7 +173,7 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
     const body = await readBody(req);
     const isJson = (req.headers['content-type'] ?? '').includes('json');
     const parsed = isJson ? parseJsonBatch(body) : parseBinaryBatch(body);
-    const ack = await store.writeBatch(parsed);
+    const ack = await store.writeBatch(parsed, branchQ);
     send(res, 200, ack);
     return;
   }
@@ -175,20 +181,22 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
   if (p === '/get') {
     if (req.method === 'GET') {
       const keys = (url.searchParams.get('keys') ?? '').split(',').filter((k) => k.length > 0);
-      const rows = await store.get(keys, snap);
+      const rows = await store.get(keys, snap, branchQ);
       send(res, 200, { results: rows.map((r) => ({ key: r.key, value: r.value?.toString('base64') ?? null })) });
       return;
     }
     if (req.method === 'POST') {
       const body = await readBody(req);
-      let doc: { keys?: unknown; snapshot?: unknown };
+      let doc: { keys?: unknown; snapshot?: unknown; branch?: unknown };
       try {
         doc = JSON.parse(body.toString('utf8'));
       } catch {
         throw new ApiError(400, 'bad_json', 'body is not valid JSON');
       }
       if (!Array.isArray(doc.keys)) throw new ApiError(400, 'bad_request', 'keys must be an array');
-      const rows = await store.get(doc.keys.map(String), doc.snapshot ? String(doc.snapshot) : snap);
+      const snapshot = doc.snapshot ? String(doc.snapshot) : snap;
+      const branch = doc.branch ? String(doc.branch) : branchQ;
+      const rows = await store.get(doc.keys.map(String), snapshot, branch);
       send(res, 200, { results: rows.map((r) => ({ key: r.key, value: r.value?.toString('base64') ?? null })) });
       return;
     }
@@ -200,7 +208,7 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
     if (!from) throw new ApiError(400, 'bad_request', 'from is required');
     const to = url.searchParams.get('to');
     const limitRaw = url.searchParams.get('limit');
-    const rows = await store.scan(from, to ?? null, limitRaw === null ? undefined : Number(limitRaw), snap);
+    const rows = await store.scan(from, to ?? null, limitRaw === null ? undefined : Number(limitRaw), snap, branchQ);
     send(res, 200, {
       results: rows.map((r) => ({ key: r.key, size: r.size, value: r.value.toString('base64') })),
     });
@@ -234,6 +242,40 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
 
   if (req.method === 'GET' && p === '/snapshots') {
     send(res, 200, { snapshots: store.listSnapshots() });
+    return;
+  }
+
+  if (p === '/branch') {
+    if (req.method === 'POST') {
+      const body = await readBody(req);
+      let name: string | undefined;
+      let snapshot: string | undefined;
+      try {
+        const doc = JSON.parse(body.toString('utf8')) as { name?: unknown; snapshot?: unknown };
+        if (doc && typeof doc.name === 'string') name = doc.name;
+        if (doc && typeof doc.snapshot === 'string') snapshot = doc.snapshot;
+      } catch {
+        throw new ApiError(400, 'bad_json', 'body is not valid JSON');
+      }
+      if (name === undefined) name = url.searchParams.get('name') ?? undefined;
+      if (snapshot === undefined) snapshot = url.searchParams.get('snapshot') ?? undefined;
+      if (!name) throw new ApiError(400, 'bad_request', 'branch name is required');
+      if (!snapshot) throw new ApiError(400, 'bad_request', 'source snapshot is required');
+      send(res, 200, await store.createBranch(name, snapshot));
+      return;
+    }
+    if (req.method === 'DELETE') {
+      const name = url.searchParams.get('name');
+      if (!name) throw new ApiError(400, 'bad_request', 'name is required');
+      await store.dropBranch(name);
+      send(res, 200, { dropped: name });
+      return;
+    }
+    throw new ApiError(405, 'method', 'use POST or DELETE');
+  }
+
+  if (req.method === 'GET' && p === '/branches') {
+    send(res, 200, { branches: store.listBranches() });
     return;
   }
 

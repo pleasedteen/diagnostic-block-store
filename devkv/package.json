@@ -10,6 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "serve": "node dist/src/server.js",
     "replay": "tsc -p tsconfig.json && node dist/scripts/replay.js",
+    "branch-replay": "tsc -p tsconfig.json && node dist/scripts/branch-replay.js",
     "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
   },
   "keywords": [],

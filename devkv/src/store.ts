@@ -14,12 +14,15 @@ import {
   FRAME_OVERHEAD,
   HEADER_FRAME_SIZE,
   KIND,
+  MAINLINE,
   MAX_KEY_BYTES,
+  RECORD_HEADER,
+  type BranchMeta,
   type CommitMeta,
   type SnapshotMeta,
   type StateFile,
 } from './format.js';
-import { KeyIndex, type Visible } from './index.js';
+import { KeyIndex, type ViewSelector, type Visible } from './index.js';
 import { compareKeyBytes } from './order.js';
 import {
   FrameCursor,
@@ -35,6 +38,7 @@ import { fsyncDir, writeAll } from './fsutil.js';
 const STATE = 'state.json';
 const STATE_TMP = /^\.state\.json\..*\.tmp$/;
 export const KEY_PREFIX = 'dev/';
+const NAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
 export interface PutRequest {
   key: string;
@@ -52,6 +56,7 @@ export interface BatchRequest {
 export interface BatchAck {
   batch: number;
   seq: number;
+  branch: number;
   put: number;
   deleted: number;
   bytes: number;
@@ -68,6 +73,14 @@ export interface ScanResult {
 export interface SnapshotInfo {
   name: string;
   seq: number;
+  createdAt: number;
+}
+export interface BranchInfo {
+  name: string;
+  id: number;
+  forkSeq: number;
+  headSeq: number;
+  source: string;
   createdAt: number;
 }
 export interface CompactionReport {
@@ -137,6 +150,14 @@ function validateKey(key: unknown): string {
   return key;
 }
 
+function validateName(name: unknown): string {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) {
+    throw new ApiError(400, 'bad_name', 'names use letters, digits, dot, dash and underscore (1..128)');
+  }
+  if (name === 'current') throw new ApiError(400, 'bad_name', '"current" is reserved');
+  return name;
+}
+
 function validateRange(from: unknown, to: unknown): { from: string; to: string | null } {
   validateKey(from);
   if (to === undefined || to === null || to === '') return { from: from as string, to: null };
@@ -151,8 +172,6 @@ async function closeQuietly(fh: fs.FileHandle | null): Promise<void> {
   if (fh) await fh.close().catch(() => undefined);
 }
 
-
-
 export class Store {
   static async open(storeOpts: StoreOptions): Promise<Store> {
     return Store.doOpen(storeOpts);
@@ -163,9 +182,11 @@ export class Store {
   private readonly index = new KeyIndex();
   private segs: SegState[] = [];
   private snapshots = new Map<string, SnapshotMeta>();
+  private branches = new Map<string, BranchMeta>();
   private seq = 0;
   private nextBatch = 1;
   private nextSegId = 1;
+  private nextBranchId = 1;
   private activeFh: fs.FileHandle | null = null;
   private active: SegState | null = null;
   /** pending (unacknowledged) bytes already written past the active len */
@@ -178,7 +199,7 @@ export class Store {
   private closing = false;
   /**
    * Running estimate of bytes invalidated by newer writes (superseded versions
-   * that no retention point observes). Compaction triggering uses it; it is a
+   * that no retention view observes). Compaction triggering uses it; it is a
    * hint, never a correctness input. Reset after each compaction.
    */
   private wasteEstimate = 0;
@@ -239,7 +260,9 @@ export class Store {
     let maxSeq = 0;
     let maxBatch = 0;
     let maxSegId = 0;
-
+    let maxBranchId = 0;
+    /** greatest durable record seq per branch id, so branch heads can be rebuilt from the log */
+    const branchHeadFromLog = new Map<number, number>();
 
     for (const id of liveIds) {
       const name = byId.get(id);
@@ -271,6 +294,7 @@ export class Store {
               this.index.insert(
                 r.key,
                 r.seq,
+                r.branch,
                 id,
                 dp,
                 r.tombstone ? -1 : r.valueOff,
@@ -278,6 +302,10 @@ export class Store {
                 r.tombstone,
               );
               if (r.seq > maxSeq) maxSeq = r.seq;
+              if (r.branch > maxBranchId) maxBranchId = r.branch;
+              if (r.branch !== MAINLINE) {
+                branchHeadFromLog.set(r.branch, Math.max(branchHeadFromLog.get(r.branch) ?? 0, r.seq));
+              }
             }
             if (!cursor.done) {
               // A header that parses but whose records do not: treat the batch
@@ -316,19 +344,29 @@ export class Store {
         this.snapshots.set(s.name, s);
         maxSeq = Math.max(maxSeq, s.seq);
       }
+      for (const b of state.branches ?? []) {
+        // The committed log is authoritative for the head: a crash between the
+        // data fsync and the state rename can leave state.json behind the
+        // durable records, exactly as it can for the mainline clock.
+        const logHead = branchHeadFromLog.get(b.id);
+        if (logHead !== undefined && logHead > b.headSeq) b.headSeq = logHead;
+        this.branches.set(b.name, b);
+        maxBranchId = Math.max(maxBranchId, b.id);
+        maxSeq = Math.max(maxSeq, b.headSeq);
+      }
       maxBatch = Math.max(maxBatch, state.nextBatch - 1);
+      this.nextBranchId = Math.max(this.nextBranchId, (state.nextBranchId ?? maxBranchId + 1));
     }
+    this.nextBranchId = Math.max(this.nextBranchId, maxBranchId + 1);
 
     this.seq = maxSeq;
     // Replay keeps every version, because the current sequence number is only
     // known once the whole log is read. Prune once here, now that all retention
-    // points (snapshots plus the current view) are known. Versions are fixed
-    // size typed-array slots, so even the unpruned replay peak is modest.
-    this.index.prune(this.retentionPointsWith(maxSeq));
+    // views (mainline, snapshots, branches) are known.
+    this.index.prune(this.retentionViews());
     this.nextBatch = maxBatch + 1;
     this.nextSegId = Math.max(this.nextSegId, maxSegId + 1);
 
-    // Nothing may be older than the oldest snapshot's visible history.
     this.recountSegments();
 
     // Choose / create the active segment and drop everything else.
@@ -406,11 +444,13 @@ export class Store {
 
   private async persistState(): Promise<void> {
     const state: StateFile = {
-      formatVersion: 2,
+      formatVersion: 3,
       segments: this.segs.map((s) => s.name),
       active: this.active?.name ?? '',
       snapshots: [...this.snapshots.values()],
+      branches: [...this.branches.values()],
       nextBatch: this.nextBatch,
+      nextBranchId: this.nextBranchId,
     };
     const tmp = path.join(this.dir, `.state.json.${process.pid}.${Date.now()}.tmp`);
     const fh = await fs.open(tmp, 'w');
@@ -427,7 +467,7 @@ export class Store {
 
   // ------------------------------------------------------------------ reads
 
-  /** Sequence number of the current view. */
+  /** Sequence number of the current mainline view. */
   currentSeq(): number {
     return this.seq;
   }
@@ -444,65 +484,96 @@ export class Store {
       .map((s) => ({ name: s.name, seq: s.seq, createdAt: s.createdAt }));
   }
 
-  /** Resolve a read point: current view, or the seq of a named snapshot. */
-  private readSeq(snapshot: string | undefined): number {
-    if (snapshot === undefined) return this.seq;
-    return this.snapshotInfo(snapshot).seq;
+  branchInfo(name: string): BranchInfo {
+    return { ...this.requireBranch(name) };
+  }
+
+  /** Live (mutable) branch metadata; throws when the branch is unknown. */
+  private requireBranch(name: string): BranchMeta {
+    const b = this.branches.get(name);
+    if (!b) throw new ApiError(404, 'no_branch', `branch not found: ${name}`);
+    return b;
+  }
+
+  listBranches(): BranchInfo[] {
+    return [...this.branches.values()]
+      .sort((a, b) => a.id - b.id)
+      .map((b) => ({ ...b }));
   }
 
   /**
-   * Read keys atomically with respect to batches: capture R once, then read.
-   * Because a batch only becomes visible after its COMMIT frame is durable, and
-   * R is the seq of the last committed batch, a multi-key read sees exactly one
-   * committed state.
+   * Resolve a read view. With neither argument it is the mainline "now" view;
+   * otherwise exactly one named snapshot or branch must be given.
    */
-  async get(keys: string[], snapshot?: string): Promise<ReadResult[]> {
+  private resolveView(snapshot: string | undefined, branch: string | undefined): ViewSelector {
+    if (snapshot !== undefined && branch !== undefined) {
+      throw new ApiError(400, 'bad_view', 'specify either a snapshot or a branch, not both');
+    }
+    if (snapshot !== undefined) {
+      const s = this.snapshotInfo(snapshot);
+      return { branch: MAINLINE, forkSeq: s.seq, headSeq: s.seq };
+    }
+    if (branch !== undefined) {
+      const b = this.branchInfo(branch);
+      return { branch: b.id, forkSeq: b.forkSeq, headSeq: b.headSeq };
+    }
+    return { branch: MAINLINE, forkSeq: this.seq, headSeq: this.seq };
+  }
+
+  /**
+   * Read keys atomically with respect to batches: capture one view once, then
+   * read. Because a batch only becomes visible after its COMMIT frame is
+   * durable, a multi-key read sees exactly one committed state.
+   */
+  async get(
+    keys: string[],
+    snapshot?: string,
+    branch?: string,
+  ): Promise<ReadResult[]> {
     if (keys.length === 0) throw new ApiError(400, 'bad_keys', 'at least one key is required');
     const validated = keys.map(validateKey);
     const out: ReadResult[] = new Array(validated.length);
-    await this.run(() => this.withSeq(snapshot, async (R) => {
-      const readers = new Map<number, SegFile>();
-      try {
+    await this.run(() => {
+      const view = this.resolveView(snapshot, branch);
+      return this.withReaders(async (readers) => {
         for (let i = 0; i < validated.length; i++) {
-          const vis = this.index.visibleAt(validated[i], R);
+          const vis = this.index.visibleAtView(validated[i], view);
           out[i] = { key: validated[i], value: vis ? await this.readValue(vis, readers) : null };
         }
-      } finally {
-        await this.releaseReaders(readers);
-      }
-    }));
+      });
+    });
     return out;
   }
 
-  /** Inclusive-start, exclusive-end scan of the visible view at R. */
-  async scan(from: string, to: string | null | undefined, limit: number | undefined, snapshot?: string): Promise<ScanResult[]> {
+  /** Inclusive-start, exclusive-end scan of the visible view. */
+  async scan(
+    from: string,
+    to: string | null | undefined,
+    limit: number | undefined,
+    snapshot?: string,
+    branch?: string,
+  ): Promise<ScanResult[]> {
     const range = validateRange(from, to);
     const cap = limit === undefined ? 10_000 : limit;
     if (!Number.isInteger(cap) || cap <= 0 || cap > 1_000_000) {
       throw new ApiError(400, 'bad_limit', 'limit must be a positive integer');
     }
     const out: ScanResult[] = [];
-    await this.run(() => this.withSeq(snapshot, async (R) => {
-      const readers = new Map<number, SegFile>();
-      try {
-        for (const v of this.index.scan(range.from, range.to, R)) {
+    await this.run(() => {
+      const view = this.resolveView(snapshot, branch);
+      return this.withReaders(async (readers) => {
+        for (const v of this.index.scanView(range.from, range.to, view)) {
           if (out.length >= cap) break;
           const value = await this.readValue(v, readers);
           if (value) out.push({ key: v.key, size: v.len, value });
         }
-      } finally {
-        await this.releaseReaders(readers);
-      }
-    }));
+      });
+    });
     return out;
   }
 
   private assertOpen(): void {
     if (this.closed) throw new ApiError(503, 'closed', 'store is closed');
-  }
-
-  private async withSeq<T>(snapshot: string | undefined, fn: (R: number) => Promise<T>): Promise<T> {
-    return fn(this.readSeq(snapshot));
   }
 
   /**
@@ -518,17 +589,22 @@ export class Store {
     return value;
   }
 
+  private async withReaders(fn: (readers: Map<number, SegFile>) => Promise<void>): Promise<void> {
+    const readers = new Map<number, SegFile>();
+    try {
+      await fn(readers);
+    } finally {
+      await this.releaseReaders(readers);
+    }
+  }
+
   /**
    * Open (or reuse) a reader and pin the segment against deletion. A reader
    * that holds a file handle to a deleted file still works on POSIX, but the
-   * pin also lets compaction know when it is safe to unlink. Reads release all
-   * pins through `closeReaders` when the operation finishes.
+   * pin also lets compaction know when it is safe to unlink.
    */
   private async releaseReaders(readers: Map<number, SegFile>): Promise<void> {
     for (const [id, r] of readers) {
-      // The segment may already be gone from the live list (compaction swapped
-      // it out while this read was in flight), so pin counts live on the
-      // segment objects themselves via `pinned`.
       await r.close().catch(() => undefined);
       const seg = this.pinnedSegments.get(id);
       if (seg) {
@@ -541,7 +617,7 @@ export class Store {
   }
 
   private async drainUnlinks(): Promise<void> {
-    for (const [name, seg] of [...this.pinnedSegments]) {
+    for (const [, seg] of [...this.pinnedSegments]) {
       if (seg.pins === 0) this.pinnedSegments.delete(seg.id);
     }
     for (const name of [...this.pendingUnlink.keys()]) {
@@ -573,8 +649,9 @@ export class Store {
 
   /** Read raw value bytes in [from,to) without the per-record tombstone checks. */
   async readRangeKeys(from: string, to: string | null): Promise<string[]> {
+    const view: ViewSelector = { branch: MAINLINE, forkSeq: this.seq, headSeq: this.seq };
     const out: string[] = [];
-    for (const v of this.index.scan(from, to, this.seq)) out.push(v.key);
+    for (const v of this.index.scanView(from, to, view)) out.push(v.key);
     return out;
   }
 
@@ -589,12 +666,14 @@ export class Store {
     return p;
   }
 
-  async writeBatch(req: BatchRequest): Promise<BatchAck> {
-    return this.run(() => this.writeBatchNow(req));
+  async writeBatch(req: BatchRequest, branchName?: string): Promise<BatchAck> {
+    return this.run(() => this.writeBatchNow(req, branchName));
   }
 
-  private async writeBatchNow(req: BatchRequest): Promise<BatchAck> {
+  private async writeBatchNow(req: BatchRequest, branchName?: string): Promise<BatchAck> {
     this.assertOpen();
+    const target = branchName === undefined ? null : this.requireBranch(branchName);
+    const branchId = target?.id ?? MAINLINE;
     const puts = req.put ?? [];
     const clears = req.clear ?? [];
     const dels = req.delete ?? [];
@@ -607,32 +686,34 @@ export class Store {
       const key = validateKey(d);
       if (seen.has(key)) throw new ApiError(400, 'duplicate_key', `duplicate key in batch: ${key}`);
       seen.add(key);
-      writeInputs.push({ key, seq: 0, value: null });
+      writeInputs.push({ key, seq: 0, branch: branchId, value: null });
     }
     for (const p of puts) {
       const key = validateKey(p.key);
       if (seen.has(key)) throw new ApiError(400, 'duplicate_key', `duplicate key in batch: ${key}`);
       seen.add(key);
       if (!Buffer.isBuffer(p.value)) throw new ApiError(400, 'bad_value', 'value must be a Buffer');
-      writeInputs.push({ key, seq: 0, value: p.value });
+      writeInputs.push({ key, seq: 0, branch: branchId, value: p.value });
     }
     const ranges = clears.map((c) => validateRange(c.from, c.to));
 
-    // Range clears are expanded into tombstones for exactly the keys that are
-    // visible right now. Keys written later (even in this same batch) are not
-    // affected because their seq is higher; keys already tombstoned at the
-    // current point need no new tombstone.
+    // Range clears expand into tombstones for exactly the keys visible in the
+    // target view right now. In a branch that means the branch's own view: the
+    // mainline history past the fork point, and other branches, are not seen.
+    const view: ViewSelector = target
+      ? { branch: target.id, forkSeq: target.forkSeq, headSeq: target.headSeq }
+      : { branch: MAINLINE, forkSeq: this.seq, headSeq: this.seq };
     const tombKeys = new Set<string>();
     const scannedPerRange: number[] = [];
     for (const r of ranges) {
-      const hit = this.index.scan(r.from, r.to, this.seq);
+      const hit = this.index.scanView(r.from, r.to, view);
       scannedPerRange.push(hit.length);
       for (const v of hit) tombKeys.add(v.key);
     }
     const seqBase = this.seq;
     let nextSeq = seqBase;
     const clearInputs: DataInput[] = [];
-    for (const k of tombKeys) clearInputs.push({ key: k, seq: 0, value: null });
+    for (const k of tombKeys) clearInputs.push({ key: k, seq: 0, branch: branchId, value: null });
     for (const d of clearInputs) d.seq = ++nextSeq;
     for (const d of writeInputs) d.seq = ++nextSeq;
     const all = [...clearInputs, ...writeInputs];
@@ -659,20 +740,22 @@ export class Store {
     let total = 0;
     for (const f of frames) total += f.length;
 
-    const supersededBefore = this.seq;
     await this.appendBatch(frames, total, (positions) => {
       const segId = this.active!.id;
       // Publish to the index only after the batch is durable.
       for (let fi = 0; fi < encoded.frames.length; fi++) {
         const pos = positions[fi];
         for (const r of encoded.frames[fi].records) {
-          const prev = this.index.versionAt(r.key, supersededBefore);
-          if (prev && !this.retainedBySnapshot(prev.seq, r.seq)) {
-            this.wasteEstimate += prev.tomb ? 24 : prev.len + 48;
+          // The version this record shadows within its own write view becomes
+          // reclaimable unless some other retention view still observes it.
+          const prev = this.index.visibleAtView(r.key, view);
+          if (prev && !this.index.retained(prev.branch, prev.seq, r.seq)) {
+            this.wasteEstimate += prev.len + 48;
           }
           this.index.insert(
             r.key,
             r.seq,
+            r.branch,
             segId,
             pos,
             r.tombstone ? -1 : r.valueOff,
@@ -683,11 +766,13 @@ export class Store {
       }
       this.seq = nextSeq;
       this.nextBatch = batchId + 1;
+      if (target) target.headSeq = nextSeq;
       this.maybeScheduleCompaction();
     });
     return {
       batch: batchId,
       seq: nextSeq,
+      branch: branchId,
       put: puts.length,
       deleted: dels.length + scannedPerRange.reduce((n, c) => n + c, 0),
       bytes: total,
@@ -759,17 +844,16 @@ export class Store {
   // -------------------------------------------------------------- snapshots
 
   /**
-   * Take a named snapshot. It is a retention point (the current seq), recorded
-   * in state.json before returning. It stays readable for the whole compaction.
+   * Take a named snapshot. It is a retention point (a mainline sequence
+   * number), recorded in state.json before returning. It stays readable for the
+   * whole compaction. Branch and snapshot names share one namespace.
    */
   async snapshot(name: string): Promise<SnapshotInfo> {
     return this.run(async () => {
       this.assertOpen();
-      if (typeof name !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(name)) {
-        throw new ApiError(400, 'bad_name', 'snapshot names use letters, digits, dot, dash and underscore');
-      }
-      if (name === 'current') throw new ApiError(400, 'bad_name', '"current" is reserved');
+      validateName(name);
       if (this.snapshots.has(name)) throw new ApiError(409, 'exists', `snapshot already exists: ${name}`);
+      if (this.branches.has(name)) throw new ApiError(409, 'exists', `a branch with that name already exists: ${name}`);
       const info: SnapshotMeta = { name, seq: this.seq, createdAt: Date.now() };
       this.snapshots.set(name, info);
       try {
@@ -797,45 +881,101 @@ export class Store {
     });
   }
 
-  /** Retention points that compaction must preserve. */
-  private retentionPoints(): number[] {
-    return this.retentionPointsWith(this.seq);
+  // ---------------------------------------------------------------- branches
+
+  /**
+   * Create a writable diagnostic branch from a named snapshot. The branch
+   * forks at the snapshot's mainline sequence number; deleting the snapshot or
+   * re-creating one with the same name never changes the fork point, so the
+   * branch keeps its data independently of the snapshot's lifecycle.
+   */
+  async createBranch(name: string, snapshotName: string): Promise<BranchInfo> {
+    return this.run(async () => {
+      this.assertOpen();
+      validateName(name);
+      if (this.branches.has(name)) throw new ApiError(409, 'exists', `branch already exists: ${name}`);
+      if (this.snapshots.has(name)) throw new ApiError(409, 'exists', `a snapshot with that name already exists: ${name}`);
+      const snap = this.snapshotInfo(snapshotName);
+      const meta: BranchMeta = {
+        name,
+        id: this.nextBranchId++,
+        forkSeq: snap.seq,
+        // A branch with no writes of its own reads exactly its fork view, so
+        // its head starts at the fork point and advances with each write.
+        headSeq: snap.seq,
+        source: snap.name,
+        createdAt: Date.now(),
+      };
+      this.branches.set(name, meta);
+      try {
+        await this.persistState();
+      } catch (err) {
+        this.branches.delete(name);
+        this.nextBranchId--;
+        throw err;
+      }
+      return { ...meta };
+    });
   }
 
-  private retentionPointsWith(current: number): number[] {
-    const pts = [current];
-    for (const s of this.snapshots.values()) if (s.seq <= current) pts.push(s.seq);
-    return pts;
+  /**
+   * Drop a branch. Its records stop being retained; the space is reclaimed by
+   * the next compaction. Mainline data and every other view are unaffected.
+   */
+  async dropBranch(name: string): Promise<void> {
+    await this.run(async () => {
+      this.assertOpen();
+      if (!this.branches.has(name)) throw new ApiError(404, 'no_branch', `branch not found: ${name}`);
+      const saved = this.branches.get(name)!;
+      this.branches.delete(name);
+      try {
+        await this.persistState();
+      } catch (err) {
+        this.branches.set(name, saved);
+        throw err;
+      }
+    });
+  }
+
+  /** Every retention view compaction must preserve. */
+  private retentionViews(): ViewSelector[] {
+    const views: ViewSelector[] = [{ branch: MAINLINE, forkSeq: this.seq, headSeq: this.seq }];
+    for (const s of this.snapshots.values()) {
+      views.push({ branch: MAINLINE, forkSeq: s.seq, headSeq: s.seq });
+    }
+    for (const b of this.branches.values()) {
+      views.push({ branch: b.id, forkSeq: b.forkSeq, headSeq: b.headSeq });
+    }
+    return views;
   }
 
   // ------------------------------------------------------------- compaction
   //
   // Compaction has three phases so that writers never have to stop:
   //
-  //   plan  (write lock)  Seal the active segment, pick the retention points,
-  //                       prune the in-memory retention set to exactly the
-  //                       observable versions, and freeze the survivor list.
-  //                       No values are read, so this is fast. Sealing means
-  //                       the active segment stops growing: the survivors in
-  //                       it can be copied without racing appends.
+  //   plan  (write lock)  Seal the active segment, build the retention views
+  //                       (mainline, snapshots, branches), prune the in-memory
+  //                       retention set to exactly the observable versions, and
+  //                       freeze the survivor list. No values are read, so this
+  //                       is fast. Sealing means the active segment stops
+  //                       growing: the survivors in it can be copied without
+  //                       racing appends.
   //   copy  (no lock)     Stream each survivor's value into fresh output
-  //                       segments. Writes continue into a new active segment.
+  //                       segments, preserving each record's branch id. Writes
+  //                       from any branch continue into a new active segment.
   //   swap  (write lock)  Publish state.json naming the outputs plus the new
   //                       active segment, retarget the index, delete the old
   //                       files.
   //
+  // Because all branches share one segment pool and records name their owning
+  // branch, a single copy keeps each observable version exactly once: bytes the
+  // mainline and a branch share are stored once, which is what bounds the
+  // on-disk footprint.
+  //
   // A crash before the swap leaves only unreferenced output files, which
-  // recovery deletes. A crash after it leaves a complete output set. Either
-  // way every acknowledged batch survives, because the active segment is
-  // carried across the swap.
-
-  /** Would a snapshot still need a version at `seq` after a write at `newer`? */
-  private retainedBySnapshot(seq: number, newer: number): boolean {
-    for (const snap of this.snapshots.values()) {
-      if (snap.seq >= seq && snap.seq < newer) return true;
-    }
-    return false;
-  }
+  // recovery deletes. A crash after it leaves a complete output set. Either way
+  // every acknowledged batch survives, because the active segment is carried
+  // across the swap.
 
   /**
    * Background maintenance. Runs when invalidated bytes exceed
@@ -858,7 +998,7 @@ export class Store {
     });
   }
 
-  /** Bytes on disk that no retention point needs (an estimate, for stats). */
+  /** Bytes on disk that no retention view needs (an estimate, for stats). */
   garbageBytes(): number {
     return this.wasteEstimate;
   }
@@ -901,11 +1041,10 @@ export class Store {
       this.assertOpen();
       // Seal the active segment so its contents stop changing for the copy.
       const sealed = await this.sealActive();
-      const points = this.retentionPoints();
-      const removed = this.index.prune(points);
+      const views = this.retentionViews();
+      const removed = this.index.prune(views);
       // Freeze only the sorted key list; each key's (small) version chain is
-      // read when its turn comes in the copy phase. Materializing every
-      // survivor up front would double the index's footprint for no reason.
+      // read when its turn comes in the copy phase.
       const keys = this.index.sortedKeys();
       const planSeq = this.seq;
       // Survivors all point at segments that existed before sealing. The fresh
@@ -1050,7 +1189,7 @@ export class Store {
       await openOut();
       const visit = async (
         key: string,
-        version: { seq: number; seg: number; pos: number; valueOff: number; len: number; tomb: boolean },
+        version: { seq: number; branch: number; seg: number; pos: number; valueOff: number; len: number; tomb: boolean },
       ): Promise<void> => {
         let value: Buffer | null = null;
         if (!version.tomb) {
@@ -1061,7 +1200,7 @@ export class Store {
             throw new ApiError(500, 'corrupt', `unreadable value in ${version.seg}@${version.pos}`);
           }
         }
-        const sz = 4 + 1 + 2 + Buffer.byteLength(key) + 4 + (value?.length ?? 0);
+        const sz = RECORD_HEADER + Buffer.byteLength(key) + (value?.length ?? 0);
         if (frameBytes > 0 && frameBytes + sz > frameTarget) await flushFrame();
         if (
           outLen + DATA_PREFIX_MAX + FRAME_OVERHEAD + frameBytes + sz > segTarget &&
@@ -1070,7 +1209,7 @@ export class Store {
           await closeOut();
           await openOut();
         }
-        frame.push({ key, seq: version.seq, value });
+        frame.push({ key, seq: version.seq, branch: version.branch, value });
         frameBytes += sz;
         copied += value?.length ?? 0;
         if (copied - lastReport >= reportEvery) {
@@ -1219,7 +1358,7 @@ export class Store {
           for (;;) {
             const r = await cursor.next();
             if (!r) break;
-            this.index.relocate(r.key, r.seq, seg.id, dp, r.tombstone ? -1 : r.valueOff, r.valueLen);
+            this.index.relocate(r.key, r.seq, r.branch, seg.id, dp, r.tombstone ? -1 : r.valueOff, r.valueLen);
           }
         }
         pos = batch.end;

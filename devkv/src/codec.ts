@@ -7,6 +7,7 @@ import {
   HEADER_FRAME_SIZE,
   KIND,
   MAX_KEY_BYTES,
+  RECORD_HEADER,
   SEGMENT_MAGIC,
   type CommitMeta,
   type Kind,
@@ -55,6 +56,8 @@ export function encodeCommitFrame(meta: CommitMeta): Buffer {
 export interface DataInput {
   key: string;
   seq: number;
+  /** owning branch id; 0 (MAINLINE) for mainline records */
+  branch: number;
   /** null means a tombstone; its encoded value length is 0 */
   value: Buffer | null;
 }
@@ -62,6 +65,7 @@ export interface DataInput {
 export interface EncodedRecord {
   key: string;
   seq: number;
+  branch: number;
   tombstone: boolean;
   /** byte offset of the value inside its frame's payload */
   valueOff: number;
@@ -91,10 +95,10 @@ export function encodeDataFrames(
   let start = 0;
   while (start < records.length) {
     let end = start + 1;
-    let bytes = 4 + 1 + 2 + Buffer.byteLength(records[start].key) + 4 + (records[start].value?.length ?? 0);
+    let bytes = RECORD_HEADER + Buffer.byteLength(records[start].key) + (records[start].value?.length ?? 0);
     for (; end < records.length; end++) {
       const r = records[end];
-      const sz = 4 + 1 + 2 + Buffer.byteLength(r.key) + 4 + (r.value?.length ?? 0);
+      const sz = RECORD_HEADER + Buffer.byteLength(r.key) + (r.value?.length ?? 0);
       if (bytes + sz > maxPayload) break;
       bytes += sz;
     }
@@ -123,6 +127,8 @@ export function encodeDataFrames(
       const kb = Buffer.from(r.key, 'utf8');
       payload.writeUInt32LE(r.seq, off);
       off += 4;
+      payload.writeUInt32LE(r.branch, off);
+      off += 4;
       const tomb = r.value === null;
       payload.writeUInt8(tomb ? FLAG_TOMBSTONE : 0, off);
       off += 1;
@@ -141,6 +147,7 @@ export function encodeDataFrames(
       recs.push({
         key: r.key,
         seq: r.seq,
+        branch: r.branch,
         tombstone: tomb,
         valueOff,
         valueLen: v?.length ?? 0,
@@ -180,6 +187,7 @@ export function dataBounds(payload: Buffer): DataBounds | null {
 
 export interface ParsedRecord {
   seq: number;
+  branch: number;
   key: string;
   tombstone: boolean;
   valueOffset: number;
@@ -201,6 +209,9 @@ export function parseDataPayload(payload: Buffer): ParsedData {
       if (off + 4 > payload.length) throw new CorruptError('record seq overruns payload');
       const seq = payload.readUInt32LE(off);
       off += 4;
+      if (off + 4 > payload.length) throw new CorruptError('record branch overruns payload');
+      const branch = payload.readUInt32LE(off);
+      off += 4;
       if (off + 1 > payload.length) throw new CorruptError('record flags overrun payload');
       const flags = payload.readUInt8(off);
       off += 1;
@@ -214,7 +225,7 @@ export function parseDataPayload(payload: Buffer): ParsedData {
       const vlen = payload.readUInt32LE(off);
       off += 4;
       if (off + vlen > payload.length) throw new CorruptError('value overruns payload');
-      records.push({ seq, key, tombstone: (flags & FLAG_TOMBSTONE) !== 0, valueOffset: off, valueLen: vlen });
+      records.push({ seq, branch, key, tombstone: (flags & FLAG_TOMBSTONE) !== 0, valueOffset: off, valueLen: vlen });
       off += vlen;
     }
     if (off !== payload.length) throw new CorruptError('trailing bytes in data payload');

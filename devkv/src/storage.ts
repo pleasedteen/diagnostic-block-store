@@ -165,6 +165,7 @@ export async function readBatch(seg: SegFile, pos: number, limit: number): Promi
 
 export interface IndexedRecord {
   seq: number;
+  branch: number;
   key: string;
   tombstone: boolean;
   /** byte offset of the value relative to the frame payload */
@@ -269,11 +270,14 @@ export class FrameCursor {
 
   async next(): Promise<IndexedRecord | null> {
     if (this.remaining === 0) return null;
-    const h1 = await this.take(7);
+    const h1 = await this.take(8);
     if (!h1) return null;
     const seq = h1.readUInt32LE(0);
-    const flags = h1.readUInt8(4);
-    const klen = h1.readUInt16LE(5);
+    const branch = h1.readUInt32LE(4);
+    const h2 = await this.take(3);
+    if (!h2) return null;
+    const flags = h2.readUInt8(0);
+    const klen = h2.readUInt16LE(1);
     const kb = await this.take(klen);
     if (!kb) return null;
     const key = kb.toString('utf8');
@@ -284,7 +288,7 @@ export class FrameCursor {
     if (this.off + vlen > this.frameEnd) return null;
     this.off += vlen;
     this.remaining--;
-    return { seq, key, tombstone: (flags & FLAG_TOMBSTONE) !== 0, valueOff, valueLen: vlen };
+    return { seq, branch, key, tombstone: (flags & FLAG_TOMBSTONE) !== 0, valueOff, valueLen: vlen };
   }
 }
 

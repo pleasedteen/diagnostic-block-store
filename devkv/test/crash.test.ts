@@ -4,12 +4,17 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Store } from '../src/store.js';
-import { SegFile } from '../src/storage.js';
-import { frameCrc, encodeHeaderFrame } from '../src/codec.js';
-import { HEADER_FRAME_SIZE, KIND, FRAME_OVERHEAD } from '../src/format.js';
+import { encodeDataFrames, encodeFrame, encodeHeaderFrame } from '../src/codec.js';
+import { KIND } from '../src/format.js';
 
 async function tmp(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), 'devkv-crash-'));
+}
+
+/** A DATA frame (no COMMIT) for one record, modeling a torn/uncommitted write. */
+function uncommittedFrame(batchId: number, key: string, value: Buffer): Buffer {
+  const enc = encodeDataFrames(batchId, [{ key, seq: 1, branch: 0, value }], 4096);
+  return Buffer.concat(enc.frames.map((f) => encodeFrame(KIND.DATA, f.payload)));
 }
 
 test('a torn tail (partial batch, no commit) leaves no effect after recovery', async () => {
@@ -24,29 +29,13 @@ test('a torn tail (partial batch, no commit) leaves no effect after recovery', a
   const segs = (await fs.readdir(dir)).filter((n) => n.startsWith('seg-'));
   assert.equal(segs.length, 1);
   const file = path.join(dir, segs[0]);
-  const payload = Buffer.alloc(4096);
-  payload.writeUInt32LE(99, 0);
-  payload.writeUInt32LE(1, 4);
-  payload.writeUInt16LE(5, 8);
-  payload.write('dev/c', 10);
-  payload.writeUInt16LE(5, 15);
-  payload.write('dev/c', 17);
-  payload.writeUInt32LE(77, 34);
-  payload.writeUInt8(0, 38);
-  payload.writeUInt16LE(5, 39);
-  payload.write('dev/c', 41);
-  payload.writeUInt32LE(1, 46);
-  payload.write('X', 50);
+  const frame = uncommittedFrame(99, 'dev/c', Buffer.from('X'));
   const fh = await fs.open(file, 'a');
-  const head = Buffer.alloc(FRAME_OVERHEAD);
-  head.writeUInt8(KIND.DATA, 0);
-  head.writeUInt32LE(payload.length, 1);
-  head.writeUInt32LE(frameCrc(KIND.DATA, payload), 5);
-  await fh.write(Buffer.concat([head, payload]));
+  await fh.write(frame);
   await fh.close();
   // and now truncate into the middle of that frame to simulate a torn write
   const st = await fs.stat(file);
-  await fs.truncate(file, st.size - payload.length);
+  await fs.truncate(file, st.size - Math.floor(frame.length / 2));
 
   const s2 = await Store.open({ dir, fsync: false });
   const r = await s2.get(['dev/a', 'dev/b', 'dev/c']);
@@ -67,25 +56,9 @@ test('a fully persisted batch without commit frame is also ignored', async () =>
   await s.close();
   const segs = (await fs.readdir(dir)).filter((n) => n.startsWith('seg-'));
   const file = path.join(dir, segs[0]);
-  const payload = Buffer.alloc(4096);
-  payload.writeUInt32LE(98, 0);
-  payload.writeUInt32LE(1, 4);
-  payload.writeUInt16LE(5, 8);
-  payload.write('dev/z', 10);
-  payload.writeUInt16LE(5, 15);
-  payload.write('dev/z', 17);
-  payload.writeUInt32LE(77, 34);
-  payload.writeUInt8(0, 38);
-  payload.writeUInt16LE(5, 39);
-  payload.write('dev/z', 41);
-  payload.writeUInt32LE(1, 46);
-  payload.write('Z', 50);
-  const head = Buffer.alloc(FRAME_OVERHEAD);
-  head.writeUInt8(KIND.DATA, 0);
-  head.writeUInt32LE(payload.length, 1);
-  head.writeUInt32LE(frameCrc(KIND.DATA, payload), 5);
+  const frame = uncommittedFrame(98, 'dev/z', Buffer.from('Z'));
   const fh = await fs.open(file, 'a');
-  await fh.write(Buffer.concat([head, payload]));
+  await fh.write(frame);
   await fh.close();
 
   const s2 = await Store.open({ dir, fsync: false });

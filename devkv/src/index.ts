@@ -1,19 +1,24 @@
 import { compareKeyBytes } from './order.js';
+import { MAINLINE } from './format.js';
 
 /**
  * In-memory index.
  *
- * There is one version per (key, retention point), so at the acceptance scale
- * the index holds a few hundred thousand versions and the post-crash RSS budget
- * leaves little room per entry. Versions are therefore stored in parallel typed
- * arrays addressed by slot, with a linked list per key:
+ * Every version slot belongs to a view: the mainline (branch 0) or a writable
+ * diagnostic branch. There is one version per (key, retention-relevant point),
+ * so the index holds only the versions that some view can observe. Versions
+ * are stored in parallel typed arrays addressed by slot, with a linked list per
+ * key:
  *
  *   heads: Map<key, slot>      first (oldest) version of the key
- *   seq/seg/pos/valueOff/len    per-slot fields
- *   next/prev                   chain links
+ *   seq/branch/seg/pos/...      per-slot fields
+ *   next/prev                   chain links (ordered by global seq)
  *
- * A version is visible at retention point R if it is the last chain entry with
- * seq <= R and is not a tombstone.
+ * A view is a {@link ViewSelector}. A record belongs to a view when
+ *   - it is a mainline record and its seq <= the view's mainline horizon, or
+ *   - it is one of the view's own branch records with seq <= headSeq.
+ * The visible version of a key in a view is its last belonging record with
+ * seq <= the view's read point; a tombstone there means "absent".
  */
 export interface VersionRef {
   slot: number;
@@ -22,10 +27,25 @@ export interface VersionRef {
 export interface Visible {
   key: string;
   seq: number;
+  branch: number;
   seg: number;
   pos: number;
   valueOff: number;
   len: number;
+}
+
+/**
+ * A read/retention view.
+ *
+ * `branch` is MAINLINE for the mainline and for snapshots (snapshots only ever
+ * observe mainline records). For a branch view it is the branch id, `forkSeq`
+ * the mainline horizon inherited from its source snapshot, and `headSeq` the
+ * greatest seq assigned to one of its own records.
+ */
+export interface ViewSelector {
+  branch: number;
+  forkSeq: number;
+  headSeq: number;
 }
 
 const NIL = -1;
@@ -34,6 +54,7 @@ const GROW_MIN = 1024;
 export class KeyIndex {
   private heads = new Map<string, number>();
   private seq!: Float64Array;
+  private branch!: Int32Array;
   private seg!: Int32Array;
   private pos!: Float64Array;
   private valueOff!: Int32Array;
@@ -44,7 +65,7 @@ export class KeyIndex {
   private capacity = 0;
   private used = 0;
   private free = NIL;
-  private points: number[] = [];
+  private views: ViewSelector[] = [];
 
   constructor() {
     this.grow(GROW_MIN);
@@ -63,6 +84,7 @@ export class KeyIndex {
   private grow(min: number): void {
     let cap = Math.max(this.capacity * 2, min, GROW_MIN);
     const seq = new Float64Array(cap);
+    const branch = new Int32Array(cap);
     const seg = new Int32Array(cap);
     const pos = new Float64Array(cap);
     const valueOff = new Int32Array(cap);
@@ -72,6 +94,7 @@ export class KeyIndex {
     const prev = new Int32Array(cap).fill(NIL);
     if (this.capacity > 0) {
       seq.set(this.seq);
+      branch.set(this.branch);
       seg.set(this.seg);
       pos.set(this.pos);
       valueOff.set(this.valueOff);
@@ -81,6 +104,7 @@ export class KeyIndex {
       prev.set(this.prev);
     }
     this.seq = seq;
+    this.branch = branch;
     this.seg = seg;
     this.pos = pos;
     this.valueOff = valueOff;
@@ -121,6 +145,7 @@ export class KeyIndex {
   insert(
     key: string,
     seq: number,
+    branch: number,
     seg: number,
     pos: number,
     valueOff: number,
@@ -131,7 +156,7 @@ export class KeyIndex {
     let slot = this.heads.get(key);
     if (slot === undefined) {
       const s = this.alloc();
-      this.write(s, seq, seg, pos, valueOff, len, tomb);
+      this.write(s, seq, branch, seg, pos, valueOff, len, tomb);
       this.heads.set(key, s);
       return;
     }
@@ -144,7 +169,7 @@ export class KeyIndex {
     }
     if (cur !== NIL && this.seq[cur] === seq) return;
     const s = this.alloc();
-    this.write(s, seq, seg, pos, valueOff, len, tomb);
+    this.write(s, seq, branch, seg, pos, valueOff, len, tomb);
     if (tail === NIL) {
       this.next[s] = slot;
       this.prev[slot] = s;
@@ -158,8 +183,18 @@ export class KeyIndex {
     }
   }
 
-  private write(s: number, seq: number, seg: number, pos: number, valueOff: number, len: number, tomb: boolean): void {
+  private write(
+    s: number,
+    seq: number,
+    branch: number,
+    seg: number,
+    pos: number,
+    valueOff: number,
+    len: number,
+    tomb: boolean,
+  ): void {
     this.seq[s] = seq;
+    this.branch[s] = branch;
     this.seg[s] = seg;
     this.pos[s] = pos;
     this.valueOff[s] = valueOff;
@@ -169,50 +204,55 @@ export class KeyIndex {
     this.prev[s] = NIL;
   }
 
-  /** Slot of the visible version at R, or NIL. */
-  private slotAt(key: string, R: number): number {
+  /** Does a record in `slot` belong to the given view? */
+  private slotInView(slot: number, v: ViewSelector): boolean {
+    const b = this.branch[slot];
+    if (b === MAINLINE) return this.seq[slot] <= v.forkSeq;
+    return b === v.branch && this.seq[slot] <= v.headSeq;
+  }
+
+  /** Slot of the visible version of `key` in view `v`, or NIL. */
+  private slotForView(key: string, v: ViewSelector): number {
     let cur = this.heads.get(key);
     if (cur === undefined) return NIL;
     let found = NIL;
-    while (cur !== NIL && this.seq[cur] <= R) {
-      found = cur;
+    const limit = v.branch === MAINLINE ? v.forkSeq : v.headSeq;
+    while (cur !== NIL && this.seq[cur] <= limit) {
+      if (this.slotInView(cur, v)) found = cur;
       cur = this.next[cur];
     }
     return found;
   }
 
-  versionAt(key: string, R: number): { seq: number; seg: number; pos: number; valueOff: number; len: number; tomb: boolean } | null {
-    const s = this.slotAt(key, R);
-    if (s === NIL) return null;
+  /** Visible (non-tombstone) version of `key` in view `v`, or null. */
+  visibleAtView(key: string, v: ViewSelector): Visible | null {
+    const s = this.slotForView(key, v);
+    if (s === NIL || this.tomb[s] === 1) return null;
+    return this.visibleOf(key, s);
+  }
+
+  private visibleOf(key: string, s: number): Visible {
     return {
+      key,
       seq: this.seq[s],
+      branch: this.branch[s],
       seg: this.seg[s],
       pos: this.pos[s],
       valueOff: this.valueOff[s],
       len: this.len[s],
-      tomb: this.tomb[s] === 1,
     };
   }
 
-  /** Visible (non-tombstone) version at R, or null. */
-  visibleAt(key: string, R: number): Visible | null {
-    const s = this.slotAt(key, R);
-    if (s === NIL || this.tomb[s] === 1) return null;
-    return { key, seq: this.seq[s], seg: this.seg[s], pos: this.pos[s], valueOff: this.valueOff[s], len: this.len[s] };
-  }
-
-  /** Visible versions at R within [from, to), sorted by key. */
-  scan(from: string, to: string | null, R: number): Visible[] {
+  /** Visible versions in view `v` within [from, to), sorted by key. */
+  scanView(from: string, to: string | null, v: ViewSelector): Visible[] {
     if (this.heads.size === 0) return [];
     const keys = [...this.heads.keys()].sort(compareKeyBytes);
     const out: Visible[] = [];
     for (const key of keys) {
       if (compareKeyBytes(key, from) < 0) continue;
       if (to !== null && compareKeyBytes(key, to) >= 0) break;
-      const s = this.slotAt(key, R);
-      if (s !== NIL && this.tomb[s] === 0) {
-        out.push({ key, seq: this.seq[s], seg: this.seg[s], pos: this.pos[s], valueOff: this.valueOff[s], len: this.len[s] });
-      }
+      const s = this.slotForView(key, v);
+      if (s !== NIL && this.tomb[s] === 0) out.push(this.visibleOf(key, s));
     }
     return out;
   }
@@ -223,12 +263,14 @@ export class KeyIndex {
   }
 
   /**
-   * Drop versions no retention point selects. Version i survives iff some point
-   * R has seq_i <= R < seq_{i+1}. `points` must include the current seq.
+   * Drop versions that no view selects. A version survives iff it is the last
+   * slot belonging to some view before the next slot, i.e. it is visible in at
+   * least one of `views`. The list must include every live retention view
+   * (mainline "now", snapshots, branch heads).
    */
-  prune(points: readonly number[]): number {
-    if (points.length === 0) return 0;
-    this.points = [...new Set(points)].sort((a, b) => a - b);
+  prune(views: readonly ViewSelector[]): number {
+    if (views.length === 0) return 0;
+    this.views = [...views];
     let removed = 0;
     for (const key of [...this.heads.keys()]) {
       removed += this.pruneChain(key);
@@ -239,14 +281,32 @@ export class KeyIndex {
   private pruneChain(key: string): number {
     const head = this.heads.get(key);
     if (head === undefined) return 0;
-    // Walk the chain, keeping only observable versions.
+    // A slot is observable when some view treats it as the visible version of
+    // this key: no later slot that belongs to the same view follows it.
     let cur = head;
     let kept = NIL;
     let removed = 0;
     while (cur !== NIL) {
       const nxt = this.next[cur];
-      const nextSeq = nxt === NIL ? Infinity : this.seq[nxt];
-      if (this.observableBetween(this.seq[cur], nextSeq)) {
+      let observable = false;
+      for (const v of this.views) {
+        if (!this.slotInView(cur, v)) continue;
+        // A later slot in the same view would shadow this one.
+        let shadowed = false;
+        let scan = nxt;
+        while (scan !== NIL) {
+          if (this.slotInView(scan, v)) {
+            shadowed = true;
+            break;
+          }
+          scan = this.next[scan];
+        }
+        if (!shadowed) {
+          observable = true;
+          break;
+        }
+      }
+      if (observable) {
         if (kept === NIL) this.heads.set(key, cur);
         else this.next[kept] = cur;
         this.prev[cur] = kept;
@@ -262,23 +322,35 @@ export class KeyIndex {
     return removed;
   }
 
-  private observableBetween(seq: number, nextSeq: number): boolean {
-    const pts = this.points;
-    let lo = 0;
-    let hi = pts.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (pts[mid] < seq) lo = mid + 1;
-      else hi = mid;
+  /**
+   * Is version (seq, branch) still visible in any view after a newer write at
+   * `newerSeq`? Used to estimate reclaimable bytes; a conservative "yes" only
+   * delays compaction, never loses data.
+   */
+  retained(branch: number, seq: number, newerSeq: number): boolean {
+    for (const v of this.views) {
+      if (branch === MAINLINE) {
+        if (v.forkSeq >= seq && v.forkSeq < newerSeq) return true;
+      } else if (v.branch === branch && v.headSeq >= seq && v.headSeq < newerSeq) {
+        return true;
+      }
     }
-    return lo < pts.length && pts[lo] < nextSeq;
+    return false;
   }
 
   /** Retarget a version after compaction copied it to a new location. */
-  relocate(key: string, seq: number, seg: number, pos: number, valueOff: number, len: number): void {
+  relocate(
+    key: string,
+    seq: number,
+    branch: number,
+    seg: number,
+    pos: number,
+    valueOff: number,
+    len: number,
+  ): void {
     let cur = this.heads.get(key);
     while (cur !== undefined && cur !== NIL) {
-      if (this.seq[cur] === seq) {
+      if (this.seq[cur] === seq && this.branch[cur] === branch) {
         this.seg[cur] = seg;
         this.pos[cur] = pos;
         this.valueOff[cur] = valueOff;
@@ -307,7 +379,7 @@ export class KeyIndex {
     return out;
   }
 
-  /** Count and total value bytes of versions observable at or below `planSeq`. */
+  /** Count and total value bytes of versions with seq <= planSeq. */
   countUpTo(planSeq: number): { count: number; bytes: number } {
     let count = 0;
     let bytes = 0;
@@ -327,6 +399,7 @@ export class KeyIndex {
   /** Versions of a key with seq <= limit, in seq order. */
   *versionsUpTo(key: string, limit: number): IterableIterator<{
     seq: number;
+    branch: number;
     seg: number;
     pos: number;
     valueOff: number;
@@ -338,6 +411,7 @@ export class KeyIndex {
       if (this.seq[cur] > limit) break;
       yield {
         seq: this.seq[cur],
+        branch: this.branch[cur],
         seg: this.seg[cur],
         pos: this.pos[cur],
         valueOff: this.valueOff[cur],

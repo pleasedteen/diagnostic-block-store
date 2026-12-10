@@ -137,3 +137,61 @@ test('errors are reported with status codes', async () => {
   res = await fetch(`${base}/nope`);
   assert.equal(res.status, 404);
 });
+
+test('branches over HTTP: fork, scoped writes, reads, scan and lifecycle', async () => {
+  const P = 'dev/httpbr/';
+  const j = (o: unknown) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(o) });
+
+  let res = await fetch(`${base}/batch`, j({ put: [{ key: `${P}a`, value: Buffer.from('A0').toString('base64') }, { key: `${P}b`, value: Buffer.from('B0').toString('base64') }] }));
+  assert.equal(res.status, 200);
+
+  res = await fetch(`${base}/snapshot`, j({ name: 'br-base' }));
+  assert.equal(res.status, 200);
+
+  res = await fetch(`${base}/branch`, j({ name: 'br1', snapshot: 'br-base' }));
+  assert.equal(res.status, 200);
+  const created = await res.json();
+  assert.equal(created.name, 'br1');
+  assert.ok(created.id > 0);
+
+  res = await fetch(`${base}/branches`);
+  assert.deepEqual((await res.json()).branches.map((b: { name: string }) => b.name), ['br1']);
+
+  // A branch-scoped write does not touch the mainline.
+  res = await fetch(`${base}/batch?branch=br1`, j({ put: [{ key: `${P}a`, value: Buffer.from('A1-branch').toString('base64') }] }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).branch, created.id);
+
+  res = await fetch(`${base}/get?keys=${P}a&branch=br1`);
+  assert.equal(Buffer.from((await res.json()).results[0].value, 'base64').toString(), 'A1-branch');
+  res = await fetch(`${base}/get`, j({ keys: [`${P}a`], branch: 'br1' }));
+  assert.equal(Buffer.from((await res.json()).results[0].value, 'base64').toString(), 'A1-branch');
+  res = await fetch(`${base}/get?keys=${P}a`);
+  assert.equal(Buffer.from((await res.json()).results[0].value, 'base64').toString(), 'A0');
+
+  // Branch scan and a clear+rewrite over HTTP.
+  res = await fetch(`${base}/scan?from=${P}&to=dev0&branch=br1`);
+  assert.deepEqual((await res.json()).results.map((r: { key: string }) => r.key), [`${P}a`, `${P}b`]);
+  res = await fetch(`${base}/batch?branch=br1`, j({
+    clear: [{ from: `${P}a`, to: `${P}c` }],
+    put: [{ key: `${P}b`, value: Buffer.from('B1-branch').toString('base64') }],
+  }));
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/get?keys=${P}a,${P}b&branch=br1`);
+  assert.deepEqual(
+    (await res.json()).results.map((r: { value: string | null }) => (r.value ? Buffer.from(r.value, 'base64').toString() : null)),
+    [null, 'B1-branch'],
+  );
+
+  // Forking from an unknown snapshot, and writing to an unknown branch, are 404s.
+  res = await fetch(`${base}/branch`, j({ name: 'brX', snapshot: 'nope' }));
+  assert.equal(res.status, 404);
+  res = await fetch(`${base}/batch?branch=ghost`, j({ put: [{ key: `${P}z`, value: Buffer.from('Z').toString('base64') }] }));
+  assert.equal(res.status, 404);
+
+  // Drop the branch; its reads 404 and it leaves the listing.
+  res = await fetch(`${base}/branch?name=br1`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/get?keys=${P}a&branch=br1`);
+  assert.equal(res.status, 404);
+});

@@ -387,7 +387,11 @@ async function appendTornTail(dir: string): Promise<void> {
 }
 
 function buildTornBatchFrame(): Buffer {
-  const enc = encodeDataFrames(999_999, [{ key: 'dev/torn', seq: 4_000_000_000, value: Buffer.alloc(64, 0xee) }], 1024);
+  const enc = encodeDataFrames(
+    999_999,
+    [{ key: 'dev/torn', seq: 4_000_000_000, branch: 0, value: Buffer.alloc(64, 0xee) }],
+    1024,
+  );
   return Buffer.concat(enc.frames.map((f) => encodeFrame(KIND.DATA, f.payload)));
 }
 
