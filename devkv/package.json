@@ -1,0 +1,24 @@
+{
+  "name": "devkv",
+  "version": "1.0.0",
+  "description": "Crash-safe ordered device-key binary KV store with snapshots and online compaction",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "serve": "node dist/src/server.js",
+    "replay": "tsc -p tsconfig.json && node dist/scripts/replay.js",
+    "test": "tsc -p tsconfig.json && node --test \"dist/test/**/*.test.js\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  },
+  "private": true,
+  "type": "module"
+}
