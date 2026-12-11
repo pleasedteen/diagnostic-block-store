@@ -6,7 +6,9 @@ import {
   encodeCommitFrame,
   encodeDataFrames,
   encodeFrame,
+  encodeRangeFrames,
   parseCommitPayload,
+  parseRangePayload,
   type DataInput,
 } from './codec.js';
 import {
@@ -16,6 +18,7 @@ import {
   KIND,
   MAX_KEY_BYTES,
   type CommitMeta,
+  type RangeMarker,
   type SnapshotMeta,
   type StateFile,
 } from './format.js';
@@ -163,6 +166,13 @@ export class Store {
   private readonly index = new KeyIndex();
   private segs: SegState[] = [];
   private snapshots = new Map<string, SnapshotMeta>();
+  /**
+   * Committed compact range-clear markers, ordered by increasing seq. They are
+   * tiny (one record per clear batch) and never pruned: an old snapshot may
+   * predate a marker, but read resolution simply ignores markers with seq > R.
+   * Compaction copies them into RANGE frames and recovery rebuilds this list.
+   */
+  private ranges: RangeMarker[] = [];
   private seq = 0;
   private nextBatch = 1;
   private nextSegId = 1;
@@ -284,6 +294,26 @@ export class Store {
               // as truncated rather than trusting half of it.
               batch.end = -1;
               break;
+            }
+          }
+          if (batch.end !== -1) {
+            for (const rp of batch.rangePos) {
+              const rf = await seg.readPayload(rp);
+              if (!rf) {
+                batch.end = -1;
+                break;
+              }
+              let markers: RangeMarker[];
+              try {
+                markers = parseRangePayload(rf);
+              } catch {
+                batch.end = -1;
+                break;
+              }
+              for (const m of markers) {
+                this.ranges.push(m);
+                if (m.seq > maxSeq) maxSeq = m.seq;
+              }
             }
           }
           if (batch.end === -1) break;
@@ -464,7 +494,7 @@ export class Store {
       const readers = new Map<number, SegFile>();
       try {
         for (let i = 0; i < validated.length; i++) {
-          const vis = this.index.visibleAt(validated[i], R);
+          const vis = this.resolveVisible(validated[i], R);
           out[i] = { key: validated[i], value: vis ? await this.readValue(vis, readers) : null };
         }
       } finally {
@@ -485,8 +515,12 @@ export class Store {
     await this.run(() => this.withSeq(snapshot, async (R) => {
       const readers = new Map<number, SegFile>();
       try {
-        for (const v of this.index.scan(range.from, range.to, R)) {
+        // Enumerate every key in the range with its latest per-key record,
+        // then apply RANGE markers by seq so compact clears are honored.
+        for (const { key } of this.index.scanLatest(range.from, range.to, R)) {
           if (out.length >= cap) break;
+          const v = this.resolveVisible(key, R);
+          if (!v) continue;
           const value = await this.readValue(v, readers);
           if (value) out.push({ key: v.key, size: v.len, value });
         }
@@ -571,10 +605,12 @@ export class Store {
     }
   }
 
-  /** Read raw value bytes in [from,to) without the per-record tombstone checks. */
+  /** Keys currently visible in [from,to), honoring tombstones and range markers. */
   async readRangeKeys(from: string, to: string | null): Promise<string[]> {
     const out: string[] = [];
-    for (const v of this.index.scan(from, to, this.seq)) out.push(v.key);
+    for (const { key } of this.index.scanLatest(from, to, this.seq)) {
+      if (this.resolveVisible(key, this.seq)) out.push(key);
+    }
     return out;
   }
 
@@ -618,41 +654,52 @@ export class Store {
     }
     const ranges = clears.map((c) => validateRange(c.from, c.to));
 
-    // Range clears are expanded into tombstones for exactly the keys that are
-    // visible right now. Keys written later (even in this same batch) are not
-    // affected because their seq is higher; keys already tombstoned at the
-    // current point need no new tombstone.
-    const tombKeys = new Set<string>();
-    const scannedPerRange: number[] = [];
-    for (const r of ranges) {
-      const hit = this.index.scan(r.from, r.to, this.seq);
-      scannedPerRange.push(hit.length);
-      for (const v of hit) tombKeys.add(v.key);
-    }
+    // A range clear is a single compact RANGE marker with its own sequence
+    // number; it is NOT expanded into one tombstone record per key. Reads and
+    // scans resolve markers against per-key records by seq, so a put later in
+    // this same batch (higher seq) still wins inside the interval.
     const seqBase = this.seq;
     let nextSeq = seqBase;
-    const clearInputs: DataInput[] = [];
-    for (const k of tombKeys) clearInputs.push({ key: k, seq: 0, value: null });
-    for (const d of clearInputs) d.seq = ++nextSeq;
+    const rangeMarkers: RangeMarker[] = ranges.map((r) => ({ seq: ++nextSeq, from: r.from, to: r.to }));
+    // Semantic order within a batch is clears -> deletes -> puts, matching the
+    // sequence assignment above (markers first, then the validated records in
+    // request order: deletes followed by puts).
     for (const d of writeInputs) d.seq = ++nextSeq;
-    const all = [...clearInputs, ...writeInputs];
+    const all = writeInputs;
 
-    // Stable order for the frame: key, then seq (ascending; later ops win).
+    // How many currently-visible keys each range covers, for the receipt's
+    // `deleted` counter. Resolution already accounts for earlier markers and
+    // tombstones, so a second clear over an already-cleared overlap reports
+    // only the keys it newly removes.
+    const coveredPerRange = ranges.map((r) => {
+      let n = 0;
+      for (const { key } of this.index.scanLatest(r.from, r.to, seqBase)) {
+        if (this.resolveVisible(key, seqBase)) n++;
+      }
+      return n;
+    });
+
+    // Stable order for the DATA frame: key, then seq (ascending; later ops win).
     all.sort((a, b) => compareKeyBytes(a.key, b.key) || a.seq - b.seq);
 
     const batchId = this.nextBatch;
     const encoded = encodeDataFrames(batchId, all, this.opts.maxFramePayload);
+    const encodedRanges = encodeRangeFrames(batchId, rangeMarkers);
     let dataBytes = 0;
     for (const f of encoded.frames) dataBytes += f.payload.length;
+    for (const f of encodedRanges) dataBytes += f.payload.length;
+    const opCount = rangeMarkers.length + all.length;
     const meta: CommitMeta = {
       t: 'commit',
       b: batchId,
       seq: nextSeq,
-      minSeq: all.length === 0 ? seqBase : seqBase + 1,
+      minSeq: opCount === 0 ? seqBase : seqBase + 1,
       rec: all.length,
       bytes: dataBytes,
+      ranges: rangeMarkers.length,
     };
     const frames = [
+      ...encodedRanges.map((f) => encodeFrame(KIND.RANGE, f.payload)),
       ...encoded.frames.map((f) => encodeFrame(KIND.DATA, f.payload)),
       encodeCommitFrame(meta),
     ];
@@ -681,6 +728,11 @@ export class Store {
           );
         }
       }
+      // Publish the compact range markers after their frames are durable.
+      for (const m of rangeMarkers) {
+        this.accountRangeWaste(m, supersededBefore);
+        this.ranges.push(m);
+      }
       this.seq = nextSeq;
       this.nextBatch = batchId + 1;
       this.maybeScheduleCompaction();
@@ -689,9 +741,51 @@ export class Store {
       batch: batchId,
       seq: nextSeq,
       put: puts.length,
-      deleted: dels.length + scannedPerRange.reduce((n, c) => n + c, 0),
+      deleted: dels.length + coveredPerRange.reduce((n, c) => n + c, 0),
       bytes: total,
     };
+  }
+
+  /**
+   * Estimate bytes a newly committed range marker invalidates (auto-compaction
+   * hint only; compaction correctness comes from retention points, not this).
+   * Only versions that are currently visible and are not pinned by a snapshot
+   * between their seq and the marker's seq count as reclaimable.
+   */
+  private accountRangeWaste(marker: RangeMarker, beforeSeq: number): void {
+    for (const { key, rec } of this.index.scanLatest(marker.from, marker.to, beforeSeq)) {
+      if (rec.tomb) continue;
+      if (!this.resolveVisible(key, beforeSeq)) continue;
+      if (!this.retainedBySnapshot(rec.seq, marker.seq)) {
+        this.wasteEstimate += rec.len + 48;
+      }
+    }
+  }
+
+  /** Latest RANGE marker with seq <= R covering `key`, or null. */
+  private latestRangeMarker(key: string, R: number): RangeMarker | null {
+    let hit: RangeMarker | null = null;
+    for (const m of this.ranges) {
+      if (m.seq > R) continue;
+      if (compareKeyBytes(key, m.from) < 0) continue;
+      if (m.to !== null && compareKeyBytes(key, m.to) >= 0) continue;
+      // Order-independent: recovery may rebuild the list from several segments.
+      if (!hit || m.seq > hit.seq) hit = m;
+    }
+    return hit;
+  }
+
+  /**
+   * Resolve the visible (non-deleted) version of `key` at read point R across
+   * per-key records (put/tombstone) and compact range markers, ordering all
+   * operations by their global seq.
+   */
+  private resolveVisible(key: string, R: number): Visible | null {
+    const rec = this.index.versionAt(key, R);
+    const marker = this.latestRangeMarker(key, R);
+    if (marker && (!rec || marker.seq > rec.seq)) return null;
+    if (!rec || rec.tomb) return null;
+    return { key, seq: rec.seq, seg: rec.seg, pos: rec.pos, valueOff: rec.valueOff, len: rec.len };
   }
 
   /**
@@ -924,12 +1018,15 @@ export class Store {
         kept,
         beforeBytes: sources.reduce((n, s) => n + s.len, 0),
         baseSeq: this.seq,
+        // Freeze the retention-visible markers too; they are copied into the
+        // output set verbatim (with their original seq numbers).
+        markers: this.ranges.filter((m) => m.seq <= planSeq).map((m) => ({ ...m })),
       };
     });
 
     const out: OutputSeg[] = [];
     try {
-      await this.copySurvivors(plan.keys, plan.planSeq, plan.sources, out);
+      await this.copySurvivors(plan.keys, plan.planSeq, plan.sources, out, plan.markers);
       return await this.run(() => this.swapCompaction(plan, out, started));
     } catch (err) {
       for (const o of out) await fs.rm(path.join(this.dir, o.name), { force: true });
@@ -950,6 +1047,7 @@ export class Store {
     planSeq: number,
     sources: { id: number; name: string; len: number }[],
     out: OutputSeg[],
+    markers: readonly RangeMarker[],
   ): Promise<void> {
     const frameTarget = Math.min(this.opts.maxFramePayload, 1024 * 1024);
     const segTarget = this.opts.segmentBytes;
@@ -1000,20 +1098,41 @@ export class Store {
       frame = [];
       frameBytes = 0;
     };
-    const closeOut = async () => {
+    const closeOut = async (writeMarkers = false) => {
       const handle = fh;
       if (handle === null) return;
       await flushFrame();
-      if (segRecs > 0) {
+      let markerCount = 0;
+      let markerMinSeq = 0;
+      let markerMaxSeq = 0;
+      if (writeMarkers && markers.length > 0) {
+        // Range markers are copied into the final output segment as RANGE
+        // frames with their original sequence numbers.
+        const rf = encodeRangeFrames(0, markers);
+        for (const ef of rf) {
+          const fbytes = encodeFrame(KIND.RANGE, ef.payload);
+          await writeAll(handle, fbytes, outLen);
+          outLen += fbytes.length;
+        }
+        markerCount = markers.length;
+        for (const m of markers) {
+          if (markerMinSeq === 0 || m.seq < markerMinSeq) markerMinSeq = m.seq;
+          if (m.seq > markerMaxSeq) markerMaxSeq = m.seq;
+        }
+      }
+      if (segRecs > 0 || markerCount > 0) {
         // Rewrites are batch 0; the commit frame still records the sequence
         // range so recovery can reconstruct the clock without state.json.
+        const minSeq = segRecs > 0 ? segMinSeq : markerMinSeq;
+        const maxSeq = Math.max(segMaxSeq, markerMaxSeq);
         const meta: CommitMeta = {
           t: 'commit',
           b: 0,
-          seq: segMaxSeq,
-          minSeq: segMinSeq,
+          seq: maxSeq,
+          minSeq,
           rec: segRecs,
           bytes: outLen - HEADER_FRAME_SIZE,
+          ranges: markerCount,
         };
         const cf = encodeCommitFrame(meta);
         await writeAll(handle, cf, outLen);
@@ -1086,7 +1205,7 @@ export class Store {
           await visit(key, version);
         }
       }
-      await closeOut();
+      await closeOut(true);
     } finally {
       for (const r of readers.values()) await r.close().catch(() => undefined);
       await closeQuietly(fh);

@@ -23,20 +23,34 @@
  *   COMMIT  payload = JSON {t:'commit', b, seq, minSeq, rec, bytes}
  *           Terminates a batch.
  *
- * A batch is the run of DATA frames followed by one COMMIT frame. A batch is
- * visible iff its COMMIT frame is complete and valid; otherwise every frame of
- * it is ignored by readers and truncated by recovery. This is what makes a
- * multi-key read see either a whole committed batch or none of it, and it is
+ *   RANGE   payload = batchId(u32) | count(u32) | rangeRec*
+ *           rangeRec = seq(u32) | fromLen(u16) | from(utf8)
+ *                      | toLen(u16) | to(utf8)   (toLen 0 = unbounded)
+ *           A compact range-clear version. Instead of expanding a clear into
+ *           one tombstone record per key (which copies every 256-byte key), a
+ *           RANGE frame records the interval once. Reads resolve the latest
+ *           operation at R across per-key records and RANGE markers, so a
+ *           later put inside the interval wins and a snapshot taken before the
+ *           marker does not see it. RANGE frames belong to the COMMIT-terminated
+ *           batch, are replayed during recovery, and are copied verbatim by
+ *           compaction.
+ *
+ * A batch is the run of DATA and RANGE frames followed by one COMMIT frame. A
+ * batch is visible iff its COMMIT frame is complete and valid; otherwise every
+ * frame of it is ignored by readers and truncated by recovery. This is what makes
+ * a multi-key read see either a whole committed batch or none of it, and it is
  * why a partially persisted, unacknowledged batch leaves no trace.
  *
  * Ordering and snapshots
  * ----------------------
- * Every mutation (put, exact delete, range clear expanded per key) gets a
- * globally increasing `seq`, assigned in commit order and increasing within a
- * batch. The visible version of a key at retention point R is the record with
- * the greatest seq <= R; a tombstone there means "absent". So "clear a range,
- * then re-write part of it in the same batch" is ordinary ordering: the re-write
- * gets a higher seq.
+ * Every mutation (put, exact delete, range clear) gets a globally increasing
+ * `seq`, assigned in commit order and increasing within a batch; a range clear
+ * is one RANGE marker with its own seq (its interval is not expanded into
+ * per-key records). The visible state of a key at retention point R is the
+ * latest operation with seq <= R: the greatest per-key record (put or
+ * tombstone) or the latest covering RANGE marker. A tombstone or a winning
+ * range marker means "absent". So "clear a range, then re-write part of it in
+ * the same batch" is ordinary ordering: the re-write gets a higher seq.
  *
  * A snapshot is logical: it stores only a sequence number R. The in-memory
  * index keeps every version that is visible at some retention point (each live
@@ -55,8 +69,22 @@ export const FLAG_TOMBSTONE = 1;
 export const KIND = {
   DATA: 1,
   COMMIT: 2,
+  /** Compact range-clear markers; payload layout documented at the top. */
+  RANGE: 3,
 } as const;
 export type Kind = (typeof KIND)[keyof typeof KIND];
+
+/**
+ * One committed range-clear version. The interval is inclusive of `from` and
+ * exclusive of `to`; `to === null` means unbounded. `seq` is the globally
+ * increasing sequence of the operation (it orders the marker against every
+ * per-key record at read time).
+ */
+export interface RangeMarker {
+  seq: number;
+  from: string;
+  to: string | null;
+}
 
 export interface CommitMeta {
   t: 'commit';
@@ -70,6 +98,8 @@ export interface CommitMeta {
   rec: number;
   /** payload bytes of the batch's DATA frames */
   bytes: number;
+  /** number of RANGE markers in the batch (absent in older commits = 0) */
+  ranges?: number;
 }
 
 export interface SnapshotMeta {

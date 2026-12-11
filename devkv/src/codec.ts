@@ -10,6 +10,7 @@ import {
   SEGMENT_MAGIC,
   type CommitMeta,
   type Kind,
+  type RangeMarker,
 } from './format.js';
 
 /** Maximum DATA payload size. A single larger record still gets its own frame. */
@@ -250,4 +251,102 @@ export function parseCommitPayload(payload: Buffer): CommitMeta {
     throw new CorruptError('invalid commit record');
   }
   return meta;
+}
+
+// ---------------------------------------------------------------- RANGE frames
+
+/** Payload header of a RANGE frame: batch id and marker count. */
+export const RANGE_PREFIX = 8;
+
+export interface EncodedRangeFrame {
+  payload: Buffer;
+  markers: RangeMarker[];
+}
+
+function rangeRecordSize(m: RangeMarker): number {
+  return 4 + 2 + Buffer.byteLength(m.from, 'utf8') + 2 + Buffer.byteLength(m.to ?? '', 'utf8');
+}
+
+/**
+ * Encode range-clear markers into RANGE payloads, each at most `maxPayload`
+ * bytes unless it holds a single oversized marker.
+ */
+export function encodeRangeFrames(
+  batchId: number,
+  markers: readonly RangeMarker[],
+  maxPayload = 1024 * 1024,
+): EncodedRangeFrame[] {
+  if (markers.length === 0) return [];
+  const frames: EncodedRangeFrame[] = [];
+  let start = 0;
+  while (start < markers.length) {
+    let end = start + 1;
+    let bytes = rangeRecordSize(markers[start]);
+    for (; end < markers.length; end++) {
+      const sz = rangeRecordSize(markers[end]);
+      if (RANGE_PREFIX + bytes + sz > maxPayload) break;
+      bytes += sz;
+    }
+    const payload = Buffer.allocUnsafe(RANGE_PREFIX + bytes);
+    payload.writeUInt32LE(batchId, 0);
+    payload.writeUInt32LE(end - start, 4);
+    let off = RANGE_PREFIX;
+    for (let i = start; i < end; i++) {
+      const m = markers[i];
+      const from = Buffer.from(m.from, 'utf8');
+      const to = m.to === null ? Buffer.alloc(0) : Buffer.from(m.to, 'utf8');
+      if (from.length > U16_MAX || to.length > U16_MAX) throw new RangeError('range bound too long');
+      payload.writeUInt32LE(m.seq >>> 0, off);
+      off += 4;
+      payload.writeUInt16LE(from.length, off);
+      off += 2;
+      from.copy(payload, off);
+      off += from.length;
+      payload.writeUInt16LE(to.length, off);
+      off += 2;
+      to.copy(payload, off);
+      off += to.length;
+    }
+    frames.push({ payload, markers: markers.slice(start, end) as RangeMarker[] });
+    start = end;
+  }
+  return frames;
+}
+
+/** Strictly parse and bounds-check a RANGE payload. Throws CorruptError. */
+export function parseRangePayload(payload: Buffer): RangeMarker[] {
+  try {
+    if (payload.length < RANGE_PREFIX) throw new CorruptError('short range payload');
+    const count = payload.readUInt32LE(4);
+    if (count === 0) throw new CorruptError('empty range frame');
+    let off = RANGE_PREFIX;
+    const out: RangeMarker[] = [];
+    for (let i = 0; i < count; i++) {
+      if (off + 4 > payload.length) throw new CorruptError('range seq overruns payload');
+      const seq = payload.readUInt32LE(off);
+      off += 4;
+      if (off + 2 > payload.length) throw new CorruptError('range from-length overruns payload');
+      const fromLen = payload.readUInt16LE(off);
+      off += 2;
+      if (fromLen > MAX_KEY_BYTES || off + fromLen > payload.length) {
+        throw new CorruptError('range from key overruns payload');
+      }
+      const from = payload.toString('utf8', off, off + fromLen);
+      off += fromLen;
+      if (off + 2 > payload.length) throw new CorruptError('range to-length overruns payload');
+      const toLen = payload.readUInt16LE(off);
+      off += 2;
+      if (toLen > MAX_KEY_BYTES || off + toLen > payload.length) {
+        throw new CorruptError('range to key overruns payload');
+      }
+      const to = toLen === 0 ? null : payload.toString('utf8', off, off + toLen);
+      off += toLen;
+      out.push({ seq, from, to });
+    }
+    if (off !== payload.length) throw new CorruptError('trailing bytes in range payload');
+    return out;
+  } catch (err) {
+    if (err instanceof CorruptError) throw err;
+    throw new CorruptError(`bad range payload: ${(err as Error).message}`);
+  }
 }

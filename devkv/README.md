@@ -13,10 +13,17 @@ online compaction that reclaims old data without stopping clients.
 npm install
 npm run build
 npm test                    # unit + crash + concurrency tests
-npm run replay              # full acceptance replay (both scenarios)
+npm run replay              # full 256 MiB acceptance replay (both scenarios)
+npm run acceptance          # exact 6 MiB / 16384 long-key workload, normal + SIGKILL rounds
 npm run replay -- --scale 1/16 --mode crash   # quick rehearsal
 npm run serve               # HTTP API on 127.0.0.1:7070, data in ./data
 ```
+
+`npm run acceptance` (or `./acceptance.sh`, or `/workspace/run-acceptance.sh` from the
+repository root) replays the exact long-device-key acceptance from the task
+specification in **both** the normal and hard-killed rounds and exits non-zero
+unless every checkpoint and every readback passes. See [section 8](#8-the-6-mib-long-key-acceptance-npm-run-acceptance).
+
 
 ---
 
@@ -47,10 +54,12 @@ Values are arbitrary binary blocks.
 
 A read is evaluated at a **sequence number** `R`:
 
-* Every mutation (put, exact delete, range clear expanded per key) gets a
-  globally increasing `seq` assigned in commit order.
-* The visible version of a key at `R` is the one with the greatest `seq ≤ R`.
-  A tombstone there means "absent".
+* Every mutation (put, exact delete, range clear) gets a globally increasing
+  `seq` assigned in commit order. A range clear is one RANGE marker with its own
+  seq rather than per-key tombstones.
+* The visible version of a key at `R` is the latest operation with `seq ≤ R`:
+  the greatest per-key record (`seq`; a tombstone means "absent") or the latest
+  covering RANGE marker. A winning tombstone or marker means "absent".
 * A snapshot stores one `R`. The current view is `R = current seq`.
 
 This is what makes snapshots free and compaction exact: the in-memory index
@@ -88,16 +97,28 @@ frames         KIND(u8) | LEN(u32) | CRC32(KIND,LEN,payload) (u32) | payload
   Bit 0 of `flags` marks a tombstone. Records are sorted by `(key, seq)`. The
   first/last key in the fixed prefix lets a range scan skip a frame without
   reading its records.
+* **RANGE** payload (compact range-clear markers)
+  ```
+  batchId(u32) | count(u32) | rangeRec*
+  rangeRec = seq(u32) | fromLen(u16) | fromKey | toLen(u16) | toKey
+             (toLen 0 = unbounded)
+  ```
+  A range clear is recorded once as a RANGE marker instead of expanding into one
+  256-byte-key tombstone per covered key. Reads resolve the latest operation
+  at `R` across per-key records and RANGE markers by global sequence number, so
+  a same-batch put inside the cleared interval (higher seq) wins and a snapshot
+  taken before the marker is unaffected. RANGE frames are replayed by recovery
+  and copied verbatim by compaction.
 * **COMMIT** payload
   ```
-  {"t":"commit","b":batchId,"seq":maxSeq,"minSeq":minSeq,"rec":n,"bytes":n}
+  {"t":"commit","b":batchId,"seq":maxSeq,"minSeq":minSeq,"rec":n,"bytes":n,"ranges":m?}
   ```
   Rewrites produced by compaction use batch id 0; their COMMIT frame records the
   sequence range so recovery can rebuild the clock even without `state.json`.
 
 ### Batch rules
 
-* A batch is DATA frames terminated by exactly one COMMIT frame.
+* A batch is DATA and RANGE frames terminated by exactly one COMMIT frame.
 * Readers and recovery only accept batches whose COMMIT frame parses and passes
   its checksum; a truncated or missing COMMIT discards the whole batch.
 * Recovery truncates the active segment to the end of the last accepted batch,
@@ -251,11 +272,75 @@ reclaiming all superseded versions while keeping every snapshot view intact.
 
 ---
 
-## 8. Tests
+## 8. The 6 MiB long-key acceptance (`npm run acceptance`)
+
+The task-specific acceptance is one command that replays **both** the normal and
+the hard-killed rounds at the exact specified scale (no scaling):
+
+```
+npm run acceptance            # from devkv/  (builds first)
+./acceptance.sh                # same, with an automatic npm install if needed
+/workspace/run-acceptance.sh   # same, from the repository/workspace root
+npm run acceptance -- --keep   # keep the two storage directories under /tmp
+npm run acceptance -- --mode normal   # only one round
+npm run acceptance -- --json   # machine-readable result
+```
+
+The workload (`scripts/acceptance-scenario.ts` is the single source of truth for
+keys, blocks, the oracle and the range list):
+
+* 16 384 original device keys, **each key name exactly 256 bytes**, each holding
+  a **64-byte** diagnostic block (4 MiB of key names + 1 MiB of blocks).
+* Cleanup batch 1 clears interval A = original indices `[0, 8192)` and writes 32
+  supplementary 256-byte-key/64-byte-block diagnostics inside A (`A\\B`).
+* Cleanup batch 2 clears interval B = `[4096, 12288)` — 8192 keys with a
+  4096-key (half) overlap on A — and writes 32 supplements in `B\\A`.
+* Named snapshots `before-cleanup` (after seeding) and `between-batches` (after
+  batch 1) are retained in `state.json`.
+* Because a 256-byte key is copied into every per-key tombstone, expanding an
+  8192-key clear would add ~2.1 MiB per batch and blow the 6 MiB checkpoint budget;
+  the store therefore records clears as compact **RANGE markers** (section 3),
+  one small frame per batch, resolved against per-key records by sequence.
+
+Checkpoints judged (the parent process measures the first two itself over a
+stdin handshake while the run child is blocked at the ack moment; the final one
+is measured by the parent after the settle child exits):
+
+| checkpoint | measured directory size | limit |
+| --- | --- | --- |
+| after batch 1 receipt, client stopped | ≈ 5.193 MiB | 6 MiB |
+| after batch 2 receipt, client stopped | ≈ 5.206 MiB | 6 MiB |
+| after compaction finished (writes paused) | ≈ 5.205 MiB | 6 MiB |
+
+Readback in every fresh process compares against an independent oracle for the
+**current** view and both snapshots: all 16 448 union keys by point `get`
+(49 344 key checks per verification pass — absent keys included) and 11 ordered
+range scans per view (33 scans), covering both intervals, the half overlap,
+the non-overlap strips, the untouched tail and the supplement boundary buckets.
+Each check compares full 64-byte contents, key order and row counts.
+
+The **normal** round runs the sequence in a child, then a verify child reopens
+and checks, then a settle child runs `compact()` and checks again. The **crash**
+round runs the identical sequence, starts compaction, and the parent SIGKILLs
+the storage child on the first `copy-progress` event (kill lands after the
+second batch receipt and after its durable ack); a torn, unacknowledged DATA
+tail is appended to the active segment. A fresh verify child performs recovery
+(orphan compaction outputs and the torn tail are discarded/truncated) and the
+same exhaustive readback; a settle child then finishes compaction and verifies
+once more. The command exits `0` only when both rounds pass every checkpoint and
+every readback; the kept directories (`--keep`) end as one compacted segment
+(~5.205 MiB) plus the 12-byte sealed tail and `state.json`.
+
+---
+
+## 9. Tests
 
 `npm test` covers:
 
 * batch atomicity, clear-then-rewrite, deletes, ordered scans;
+* compact RANGE markers: overlapping clears, seq ordering vs same-batch puts,
+  snapshot views, reopen recovery, compaction copy and a size regression for
+  long-key intervals (`test/range-clear.test.ts`);
 * snapshot stability across overwrites, compaction, and reopen;
 * torn tail, persisted-but-uncommitted batch, half-written segment header,
   interrupted-compaction residue;
@@ -265,7 +350,7 @@ reclaiming all superseded versions while keeping every snapshot view intact.
 * automatic background maintenance;
 * the HTTP surface end to end.
 
-## 9. Known limits
+## 10. Known limits
 
 * One writer process per directory; there is no multi-process coordination.
 * Compaction memory is bounded by the index (a fixed-size slot per retained

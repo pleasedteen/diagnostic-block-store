@@ -223,6 +223,29 @@ export class KeyIndex {
   }
 
   /**
+   * Latest per-key record at R for every key in [from,to), including
+   * tombstones. Unlike `scan`, range-clear resolution in the Store needs the
+   * latest per-key seq even when it is a tombstone, so it can be ordered
+   * against RANGE markers.
+   */
+  scanLatest(
+    from: string,
+    to: string | null,
+    R: number,
+  ): { key: string; rec: NonNullable<ReturnType<KeyIndex['versionAt']>> }[] {
+    if (this.heads.size === 0) return [];
+    const keys = [...this.heads.keys()].sort(compareKeyBytes);
+    const out: { key: string; rec: NonNullable<ReturnType<KeyIndex['versionAt']>> }[] = [];
+    for (const key of keys) {
+      if (compareKeyBytes(key, from) < 0) continue;
+      if (to !== null && compareKeyBytes(key, to) >= 0) break;
+      const rec = this.versionAt(key, R);
+      if (rec) out.push({ key, rec });
+    }
+    return out;
+  }
+
+  /**
    * Drop versions no retention point selects. Version i survives iff some point
    * R has seq_i <= R < seq_{i+1}. `points` must include the current seq.
    */

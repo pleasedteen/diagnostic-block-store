@@ -126,6 +126,8 @@ export interface ParsedBatch {
   meta: CommitMeta;
   /** absolute offsets of the batch's DATA frames, in order */
   dataPos: number[];
+  /** absolute offsets of the batch's RANGE frames, in order */
+  rangePos: number[];
   /** offset just past the COMMIT frame */
   end: number;
 }
@@ -139,6 +141,7 @@ export async function readBatch(seg: SegFile, pos: number, limit: number): Promi
   // CRC-checked) by FrameCursor when a caller actually needs their records, so
   // recovery never has to hold a whole frame in memory.
   const dataPos: number[] = [];
+  const rangePos: number[] = [];
   let cur = pos;
   while (cur + FRAME_OVERHEAD <= Math.min(limit, seg.size)) {
     const head = await seg.readHead(cur);
@@ -154,11 +157,19 @@ export async function readBatch(seg: SegFile, pos: number, limit: number): Promi
       } catch {
         return null;
       }
-      return { meta, dataPos, end: next };
+      return { meta, dataPos, rangePos, end: next };
     }
-    if (head.kind !== KIND.DATA) return null;
-    dataPos.push(cur);
-    cur = next;
+    if (head.kind === KIND.DATA) {
+      dataPos.push(cur);
+      cur = next;
+      continue;
+    }
+    if (head.kind === KIND.RANGE) {
+      rangePos.push(cur);
+      cur = next;
+      continue;
+    }
+    return null;
   }
   return null;
 }
