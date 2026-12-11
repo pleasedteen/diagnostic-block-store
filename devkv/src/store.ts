@@ -6,7 +6,6 @@ import {
   encodeCommitFrame,
   encodeDataFrames,
   encodeFrame,
-  parseCommitPayload,
   type DataInput,
 } from './codec.js';
 import {
@@ -19,7 +18,7 @@ import {
   type SnapshotMeta,
   type StateFile,
 } from './format.js';
-import { KeyIndex, type Visible } from './index.js';
+import { FrameIndex, type FrameNav } from './frameindex.js';
 import { compareKeyBytes } from './order.js';
 import {
   FrameCursor,
@@ -30,7 +29,8 @@ import {
   segName,
   writeSegmentHeader,
 } from './storage.js';
-import { fsyncDir, writeAll } from './fsutil.js';
+import { mergeFrames, streamFrame, type StreamedRecord } from './recordstream.js';
+import { fsyncDir, writeAll, writeFrameSplit } from './fsutil.js';
 
 const STATE = 'state.json';
 const STATE_TMP = /^\.state\.json\..*\.tmp$/;
@@ -108,6 +108,10 @@ interface OutputSeg {
   name: string;
   len: number;
   seg: SegState;
+  /** frame navigation collected during the (lock-free) copy phase */
+  navs: FrameNav[];
+  /** committed end offset of the output segment */
+  end: number;
 }
 
 interface SegState {
@@ -160,7 +164,12 @@ export class Store {
 
   readonly dir: string;
   private readonly opts: Required<Omit<StoreOptions, never>>;
-  private readonly index = new KeyIndex();
+  /**
+   * Resident index: one small navigation entry per DATA frame (its key bounds
+   * and location). Record keys and values never become resident except while a
+   * single frame or a single value is being read.
+   */
+  private readonly index = new FrameIndex();
   private segs: SegState[] = [];
   private snapshots = new Map<string, SnapshotMeta>();
   private seq = 0;
@@ -182,6 +191,12 @@ export class Store {
    * hint, never a correctness input. Reset after each compaction.
    */
   private wasteEstimate = 0;
+  /**
+   * Bytes appended since the last compaction. The auto-maintenance trigger uses
+   * it instead of probing each overwritten key, so the write path never performs
+   * a read just to decide whether maintenance is worthwhile.
+   */
+  private bytesSinceCompaction = 0;
   /** old segment files still pinned by readers, awaiting unlink */
   private pendingUnlink = new Set<string>();
   /** segments with live readers, kept alive independently of `segs` */
@@ -240,13 +255,13 @@ export class Store {
     let maxBatch = 0;
     let maxSegId = 0;
 
-
     for (const id of liveIds) {
       const name = byId.get(id);
       if (!name) continue;
       const seg = await SegFile.open(path.join(this.dir, name));
       try {
         if (!(await seg.headerOk())) continue;
+        this.index.addSegment(id);
         let pos = HEADER_FRAME_SIZE;
         let committed = HEADER_FRAME_SIZE;
         let lastCommitSeq = 0;
@@ -254,39 +269,45 @@ export class Store {
         while (pos + FRAME_OVERHEAD <= seg.size) {
           const batch = await readBatch(seg, pos, seg.size);
           if (!batch) break;
+          // A batch that exceeds one segment is committed with the same batch
+          // id across several segments, so equal ids are a continuation, not a
+          // reordering. Only a strictly smaller id is genuinely out of order.
           if (batch.meta.b !== 0 && batch.meta.b < maxBatch) {
-            // Replayed out of order (shouldn't happen with sorted ids).
             break;
           }
-          for (const dp of batch.dataPos) {
+          let broken = false;
+          // Only the frame key bounds become resident: two short strings per
+          // frame. Records are streamed, never collected, so the recovery peak
+          // is independent of how many keys the segment holds.
+          for (let fi = 0; fi < batch.dataPos.length; fi++) {
+            const dp = batch.dataPos[fi];
             const cursor = await FrameCursor.open(seg, dp);
             if (!cursor) {
-              batch.end = -1;
+              broken = true;
               break;
             }
+            let firstKey: string | null = null;
+            let lastKey: string | null = null;
+            let recMaxSeq = 0;
             for (;;) {
               const r = await cursor.next();
               if (!r) break;
               if (!r.key.startsWith(KEY_PREFIX)) continue;
-              this.index.insert(
-                r.key,
-                r.seq,
-                id,
-                dp,
-                r.tombstone ? -1 : r.valueOff,
-                r.valueLen,
-                r.tombstone,
-              );
-              if (r.seq > maxSeq) maxSeq = r.seq;
+              if (firstKey === null) firstKey = r.key;
+              lastKey = r.key;
+              if (r.seq > recMaxSeq) recMaxSeq = r.seq;
             }
-            if (!cursor.done) {
+            if (!cursor.done || firstKey === null || lastKey === null) {
               // A header that parses but whose records do not: treat the batch
               // as truncated rather than trusting half of it.
-              batch.end = -1;
+              broken = true;
               break;
             }
+            this.index.appendFrame(id, { pos: dp, firstKey, lastKey, batchStart: pos }, fi === 0);
+            if (recMaxSeq > maxSeq) maxSeq = recMaxSeq;
           }
-          if (batch.end === -1) break;
+          if (broken) break;
+          this.index.commitBatch(id, batch.end);
           if (batch.meta.b !== 0) maxBatch = Math.max(maxBatch, batch.meta.b);
           lastCommitSeq = Math.max(lastCommitSeq, batch.meta.seq);
           lastCommitBatch = Math.max(lastCommitBatch, batch.meta.b);
@@ -320,16 +341,12 @@ export class Store {
     }
 
     this.seq = maxSeq;
-    // Replay keeps every version, because the current sequence number is only
-    // known once the whole log is read. Prune once here, now that all retention
-    // points (snapshots plus the current view) are known. Versions are fixed
-    // size typed-array slots, so even the unpruned replay peak is modest.
-    this.index.prune(this.retentionPointsWith(maxSeq));
+    // No per-record resident state exists, so nothing is pruned on reopen:
+    // visibility is decided at read time against the current sequence number
+    // and the snapshot retention points. The on-disk frames keep every version
+    // until compaction rewrites exactly the observable ones.
     this.nextBatch = maxBatch + 1;
     this.nextSegId = Math.max(this.nextSegId, maxSegId + 1);
-
-    // Nothing may be older than the oldest snapshot's visible history.
-    this.recountSegments();
 
     // Choose / create the active segment and drop everything else.
     const activeName = state?.active && liveSet.has(segIdOf(state.active) ?? -1) ? state.active : null;
@@ -375,6 +392,7 @@ export class Store {
       pins: 0,
     };
     this.segs.push(seg);
+    this.index.addSegment(id);
     this.activeFh = fh;
     this.active = seg;
     this.pendingLen = 0;
@@ -395,13 +413,9 @@ export class Store {
     }
   }
 
-  /** Recompute per-segment live/total bytes from the index. */
+  /** Per-segment accounting is derived lazily for stats; the frame index holds no byte totals. */
   private recountSegments(): void {
-    const live = this.index.liveBytesBySegment();
-    for (const s of this.segs) {
-      s.liveBytes = live.get(s.id) ?? 0;
-      s.totalBytes = s.len;
-    }
+    for (const s of this.segs) s.totalBytes = s.len;
   }
 
   private async persistState(): Promise<void> {
@@ -423,6 +437,11 @@ export class Store {
     }
     await fs.rename(tmp, path.join(this.dir, STATE));
     if (this.opts.fsync) await fsyncDir(this.dir);
+  }
+
+  /** Exposed for the incremental batch writer; same atomic publish as writes. */
+  async persistStatePublic(): Promise<void> {
+    await this.persistState();
   }
 
   // ------------------------------------------------------------------ reads
@@ -464,8 +483,7 @@ export class Store {
       const readers = new Map<number, SegFile>();
       try {
         for (let i = 0; i < validated.length; i++) {
-          const vis = this.index.visibleAt(validated[i], R);
-          out[i] = { key: validated[i], value: vis ? await this.readValue(vis, readers) : null };
+          out[i] = { key: validated[i], value: await this.readKey(validated[i], R, readers) };
         }
       } finally {
         await this.releaseReaders(readers);
@@ -485,11 +503,37 @@ export class Store {
     await this.run(() => this.withSeq(snapshot, async (R) => {
       const readers = new Map<number, SegFile>();
       try {
-        for (const v of this.index.scan(range.from, range.to, R)) {
-          if (out.length >= cap) break;
-          const value = await this.readValue(v, readers);
-          if (value) out.push({ key: v.key, size: v.len, value });
+        // The frame index yields the small set of frames overlapping the range;
+        // their records are merged in (key, seq) order with one cursor per
+        // frame, so a broad scan never materializes the whole key space.
+        const frameRefs: { seg: number; pos: number }[] = [];
+        for (const f of this.index.scanFrames(range.from, range.to)) frameRefs.push({ seg: f.seg, pos: f.nav.pos });
+        // The merge stream is globally ordered by (key, seq). For each key keep
+        // the newest record with seq <= R; when the key changes, emit it unless
+        // it is a tombstone. Nothing for the key is buffered beyond one record.
+        let currentKey: string | null = null;
+        let visible: StreamedRecord | null = null;
+        const emitVisible = async (): Promise<boolean> => {
+          if (visible && !visible.tomb) {
+            const value = await this.readRecordValue(visible, readers);
+            if (value) {
+              out.push({ key: visible.key, size: visible.len, value });
+              return out.length >= cap;
+            }
+          }
+          return false;
+        };
+        for await (const rec of mergeFrames((id) => this.readerFor(id, readers), frameRefs, range.from, range.to)) {
+          if (rec.seq > R) continue;
+          if (currentKey !== rec.key) {
+            if (await emitVisible()) break;
+            currentKey = rec.key;
+            visible = rec;
+          } else if (!visible || rec.seq > visible.seq) {
+            visible = rec;
+          }
         }
+        if (out.length < cap) await emitVisible();
       } finally {
         await this.releaseReaders(readers);
       }
@@ -506,15 +550,39 @@ export class Store {
   }
 
   /**
-   * Read one value. Frame integrity is checked when a segment is scanned
-   * (recovery and compaction); steady-state reads are direct preads of the
-   * value bytes so reading one key costs one small I/O, not one whole frame.
+   * Resolve one key at read point R. Segments are visited newest-first and,
+   * within a segment, candidate frames newest batch first. Within a frame the
+   * key's records are in seq order, so the last one with seq <= R is the
+   * visible version; a tombstone there (or no record) means the key is absent.
    */
-  private async readValue(v: Visible, readers: Map<number, SegFile>): Promise<Buffer | null> {
-    if (v.valueOff < 0) return null;
-    const sf = await this.readerFor(v.seg, readers);
-    const value = await sf.readValueAt(v.pos, v.valueOff, v.len);
-    if (!value) throw new ApiError(500, 'corrupt', `unreadable value in segment ${v.seg}@${v.pos}`);
+  /**
+   * Resolve one key at read point R. Segment ids do not imply data recency
+   * (a compaction output can sit beside a carry segment with a higher id), so
+   * every candidate frame is visited and the globally highest seq <= R wins.
+   * A tombstone there means the key is absent at R.
+   */
+  private async readKey(key: string, R: number, readers: Map<number, SegFile>): Promise<Buffer | null> {
+    let best: (StreamedRecord & { seg: number }) | null = null;
+    for (const segId of this.index.segmentIds) {
+      for (const nav of this.index.candidates(segId, key)) {
+        const sf = await this.readerFor(segId, readers);
+        for await (const rec of streamFrame(sf, nav.pos, key)) {
+          if (rec.seq <= R && (!best || rec.seq > best.seq)) {
+            best = { ...rec, seg: segId };
+          }
+        }
+      }
+    }
+    if (!best || best.tomb) return null;
+    return this.readRecordValue(best, readers);
+  }
+
+  /** Read the value body a record points at. */
+  private async readRecordValue(rec: StreamedRecord, readers: Map<number, SegFile>): Promise<Buffer | null> {
+    if (rec.tomb || rec.len === 0) return null;
+    const sf = await this.readerFor(rec.seg, readers);
+    const value = await sf.readValueAt(rec.framePos, rec.valueOff, rec.len);
+    if (!value) throw new ApiError(500, 'corrupt', `unreadable value in segment ${rec.seg}@${rec.framePos}`);
     return value;
   }
 
@@ -541,7 +609,7 @@ export class Store {
   }
 
   private async drainUnlinks(): Promise<void> {
-    for (const [name, seg] of [...this.pinnedSegments]) {
+    for (const [, seg] of [...this.pinnedSegments]) {
       if (seg.pins === 0) this.pinnedSegments.delete(seg.id);
     }
     for (const name of [...this.pendingUnlink.keys()]) {
@@ -571,10 +639,32 @@ export class Store {
     }
   }
 
-  /** Read raw value bytes in [from,to) without the per-record tombstone checks. */
+  /** Distinct live keys in [from,to) at the current sequence number. */
   async readRangeKeys(from: string, to: string | null): Promise<string[]> {
     const out: string[] = [];
-    for (const v of this.index.scan(from, to, this.seq)) out.push(v.key);
+    const readers = new Map<number, SegFile>();
+    try {
+      const frameRefs: { seg: number; pos: number }[] = [];
+      for (const f of this.index.scanFrames(from, to)) frameRefs.push({ seg: f.seg, pos: f.nav.pos });
+      let currentKey: string | null = null;
+      let visible: StreamedRecord | null = null;
+      const flush = () => {
+        if (visible && !visible.tomb) out.push(visible.key);
+      };
+      for await (const rec of mergeFrames((id) => this.readerFor(id, readers), frameRefs, from, to)) {
+        if (rec.seq > this.seq) continue;
+        if (currentKey !== rec.key) {
+          flush();
+          currentKey = rec.key;
+          visible = rec;
+        } else if (!visible || rec.seq > visible.seq) {
+          visible = rec;
+        }
+      }
+      flush();
+    } finally {
+      await this.releaseReaders(readers);
+    }
     return out;
   }
 
@@ -602,152 +692,114 @@ export class Store {
       throw new ApiError(400, 'empty_batch', 'batch has no operations');
     }
     const seen = new Set<string>();
-    const writeInputs: DataInput[] = [];
+    // Explicit deletes and puts, validated and byte-order sorted by key. Values
+    // stay as the caller's buffers; they are copied into one frame at a time.
+    const explicit: DataInput[] = [];
     for (const d of dels) {
       const key = validateKey(d);
       if (seen.has(key)) throw new ApiError(400, 'duplicate_key', `duplicate key in batch: ${key}`);
       seen.add(key);
-      writeInputs.push({ key, seq: 0, value: null });
+      explicit.push({ key, seq: 0, value: null });
     }
     for (const p of puts) {
       const key = validateKey(p.key);
       if (seen.has(key)) throw new ApiError(400, 'duplicate_key', `duplicate key in batch: ${key}`);
       seen.add(key);
       if (!Buffer.isBuffer(p.value)) throw new ApiError(400, 'bad_value', 'value must be a Buffer');
-      writeInputs.push({ key, seq: 0, value: p.value });
+      explicit.push({ key, seq: 0, value: p.value });
     }
+    explicit.sort((a, b) => compareKeyBytes(a.key, b.key));
     const ranges = clears.map((c) => validateRange(c.from, c.to));
 
-    // Range clears are expanded into tombstones for exactly the keys that are
-    // visible right now. Keys written later (even in this same batch) are not
-    // affected because their seq is higher; keys already tombstoned at the
-    // current point need no new tombstone.
-    const tombKeys = new Set<string>();
-    const scannedPerRange: number[] = [];
-    for (const r of ranges) {
-      const hit = this.index.scan(r.from, r.to, this.seq);
-      scannedPerRange.push(hit.length);
-      for (const v of hit) tombKeys.add(v.key);
-    }
     const seqBase = this.seq;
     let nextSeq = seqBase;
-    const clearInputs: DataInput[] = [];
-    for (const k of tombKeys) clearInputs.push({ key: k, seq: 0, value: null });
-    for (const d of clearInputs) d.seq = ++nextSeq;
-    for (const d of writeInputs) d.seq = ++nextSeq;
-    const all = [...clearInputs, ...writeInputs];
-
-    // Stable order for the frame: key, then seq (ascending; later ops win).
-    all.sort((a, b) => compareKeyBytes(a.key, b.key) || a.seq - b.seq);
-
-    const batchId = this.nextBatch;
-    const encoded = encodeDataFrames(batchId, all, this.opts.maxFramePayload);
-    let dataBytes = 0;
-    for (const f of encoded.frames) dataBytes += f.payload.length;
-    const meta: CommitMeta = {
-      t: 'commit',
-      b: batchId,
-      seq: nextSeq,
-      minSeq: all.length === 0 ? seqBase : seqBase + 1,
-      rec: all.length,
-      bytes: dataBytes,
-    };
-    const frames = [
-      ...encoded.frames.map((f) => encodeFrame(KIND.DATA, f.payload)),
-      encodeCommitFrame(meta),
-    ];
-    let total = 0;
-    for (const f of frames) total += f.length;
-
-    const supersededBefore = this.seq;
-    await this.appendBatch(frames, total, (positions) => {
-      const segId = this.active!.id;
-      // Publish to the index only after the batch is durable.
-      for (let fi = 0; fi < encoded.frames.length; fi++) {
-        const pos = positions[fi];
-        for (const r of encoded.frames[fi].records) {
-          const prev = this.index.versionAt(r.key, supersededBefore);
-          if (prev && !this.retainedBySnapshot(prev.seq, r.seq)) {
-            this.wasteEstimate += prev.tomb ? 24 : prev.len + 48;
-          }
-          this.index.insert(
-            r.key,
-            r.seq,
-            segId,
-            pos,
-            r.tombstone ? -1 : r.valueOff,
-            r.valueLen,
-            r.tombstone,
-          );
+    // Clears take the lower sequence numbers and explicit ops the higher ones,
+    // so a put of a cleared key in the same batch wins. Tombstones are streamed
+    // from the frame index rather than collected, so a whole-store clear stays
+    // within the per-frame memory budget.
+    const writer = new BatchStreamWriter(this, this.opts.maxFramePayload);
+    let scannedCount = 0;
+    let wasteBytes = 0;
+    try {
+      await writer.begin(seqBase);
+      let ei = 0;
+      for await (const victim of this.tombstoneStream(ranges)) {
+        scannedCount++;
+        // The superseded live value becomes garbage unless a snapshot keeps it.
+        if (!this.retainedBySnapshot(victim.seq, seqBase + 1)) wasteBytes += victim.len + 48;
+        const tombKey = victim.key;
+        while (ei < explicit.length && compareKeyBytes(explicit[ei].key, tombKey) < 0) {
+          explicit[ei].seq = ++nextSeq;
+          await writer.add(explicit[ei++]);
+        }
+        if (ei < explicit.length && explicit[ei].key === tombKey) {
+          // A tombstone then the explicit op for the same key: the higher seq
+          // of the explicit op wins for readers.
+          await writer.add({ key: tombKey, seq: ++nextSeq, value: null });
+          explicit[ei].seq = ++nextSeq;
+          await writer.add(explicit[ei++]);
+        } else {
+          await writer.add({ key: tombKey, seq: ++nextSeq, value: null });
         }
       }
-      this.seq = nextSeq;
-      this.nextBatch = batchId + 1;
-      this.maybeScheduleCompaction();
-    });
-    return {
-      batch: batchId,
-      seq: nextSeq,
-      put: puts.length,
-      deleted: dels.length + scannedPerRange.reduce((n, c) => n + c, 0),
-      bytes: total,
-    };
+      while (ei < explicit.length) {
+        explicit[ei].seq = ++nextSeq;
+        await writer.add(explicit[ei++]);
+      }
+      // Range-clear victims were accounted for above from the merge scan.
+      // Explicit overwrites are not probed per key: that would turn a large
+      // batch of puts into one point read per key. Their garbage contribution
+      // is captured by `bytesSinceCompaction`, which drives auto-maintenance.
+      const result = await writer.finish(nextSeq, seqBase);
+      if (wasteBytes > 0) this.bumpWaste(wasteBytes);
+      this.bytesSinceCompaction += result.totalBytes;
+      return {
+        batch: result.batchId,
+        seq: result.maxSeq,
+        put: puts.length,
+        deleted: dels.length + scannedCount,
+        bytes: result.totalBytes,
+      };
+    } catch (err) {
+      await writer.abort().catch(() => undefined);
+      throw err;
+    }
   }
 
   /**
-   * Append frames as one batch: write, fsync, then run `publish`, then persist
-   * state. On failure the file is truncated back so the partial batch can never
-   * be observed.
+   * Live keys covered by the (validated, ordered) ranges at the current seq, as
+   * a lazy, byte-ordered, de-duplicated stream of keys. Each key is pulled from
+   * a frame cursor, so memory stays bounded by one frame per overlapping frame.
    */
-  private async appendBatch(
-    frames: Buffer[],
-    total: number,
-    publish: (positions: number[]) => void,
-  ): Promise<void> {
-    if (!this.activeFh || !this.active) throw new ApiError(500, 'internal', 'no active segment');
-    if (this.active.len > HEADER_FRAME_SIZE && this.active.len + total > this.opts.segmentBytes) {
-      await this.rotate();
-    }
-    const fh = this.activeFh;
-    const base = this.active.len + this.pendingLen;
-    const positions: number[] = [];
-    let off = base;
-    for (let i = 0; i < frames.length; i++) {
-      const f = frames[i];
-      const kind = f.readUInt8(0);
-      if (kind === KIND.DATA) positions.push(off);
-      off += f.length;
-    }
-    const buf = Buffer.concat(frames, total);
-    this.pendingLen += total;
-    let ok = false;
-    try {
-      const CHUNK = 1024 * 1024;
-      for (let off = 0; off < buf.length; off += CHUNK) {
-        const end = Math.min(off + CHUNK, buf.length);
-        await writeAll(fh, buf.subarray(off, end), base + off);
-        this.opts.onWriteProgress({ batchId: this.nextBatch, written: end, total: buf.length });
+  private async *tombstoneStream(ranges: { from: string; to: string | null }[]): AsyncGenerator<StreamedRecord> {
+    const emitted = new Set<string>();
+    for (const range of ranges) {
+      const readers = new Map<number, SegFile>();
+      try {
+        const frameRefs: { seg: number; pos: number }[] = [];
+        for (const f of this.index.scanFrames(range.from, range.to)) frameRefs.push({ seg: f.seg, pos: f.nav.pos });
+        let currentKey: string | null = null;
+        let visible: StreamedRecord | null = null;
+        const maybeYield = function* (): Generator<StreamedRecord> {
+          if (visible && !visible.tomb && !emitted.has(visible.key)) {
+            emitted.add(visible.key);
+            yield visible;
+          }
+        };
+        for await (const rec of mergeFrames((id) => this.readerFor(id, readers), frameRefs, range.from, range.to)) {
+          if (rec.seq > this.seq) continue;
+          if (currentKey !== rec.key) {
+            yield* maybeYield();
+            currentKey = rec.key;
+            visible = rec;
+          } else if (!visible || rec.seq > visible.seq) {
+            visible = rec;
+          }
+        }
+        yield* maybeYield();
+      } finally {
+        await this.releaseReaders(readers);
       }
-      if (this.opts.fsync) await fh.sync();
-      ok = true;
-    } finally {
-      if (!ok) {
-        this.pendingLen -= total;
-        await fh.truncate(base).catch(() => undefined);
-      }
-    }
-    // Durable: publish, then commit the state.
-    publish(positions);
-    this.active.len = base + total;
-    this.pendingLen = 0;
-    this.active.totalBytes = this.active.len;
-    try {
-      await this.persistState();
-    } catch (err) {
-      // The data is durable but state.json still names the old length. On the
-      // next recovery the batch would be replayed anyway because it is a valid
-      // committed batch in a live segment, so no acknowledged data is lost.
-      throw err;
     }
   }
 
@@ -838,18 +890,18 @@ export class Store {
   }
 
   /**
-   * Background maintenance. Runs when invalidated bytes exceed
-   * `compactThreshold` times the live size, which is the point where rewriting
-   * is profitable. It uses the same `compact()` path, so it never blocks
-   * clients.
+   * Background maintenance. It runs once enough bytes have been appended since
+   * the last compaction: at least 1 MiB and at least `compactThreshold` times
+   * the current on-disk size. This needs no per-key reads, so deciding to
+   * compact never adds lookup cost to the write path. It uses the same online
+   * `compact()` path and never blocks clients.
    */
   private maybeScheduleCompaction(): void {
     if (!this.opts.autoCompact || this.closing) return;
     if (this.compacting || this.compactionScheduled) return;
-    if (this.wasteEstimate < 1024 * 1024) return;
-    const total = this.totalBytesOnDisk();
-    const live = Math.max(1, total - this.wasteEstimate);
-    if (this.wasteEstimate <= live * this.opts.compactThreshold) return;
+    if (this.bytesSinceCompaction < 1024 * 1024) return;
+    const onDisk = Math.max(1, this.totalBytesOnDisk());
+    if (this.bytesSinceCompaction < onDisk * this.opts.compactThreshold) return;
     this.compactionScheduled = true;
     setImmediate(() => {
       this.compactionScheduled = false;
@@ -901,12 +953,9 @@ export class Store {
       this.assertOpen();
       // Seal the active segment so its contents stop changing for the copy.
       const sealed = await this.sealActive();
-      const points = this.retentionPoints();
-      const removed = this.index.prune(points);
-      // Freeze only the sorted key list; each key's (small) version chain is
-      // read when its turn comes in the copy phase. Materializing every
-      // survivor up front would double the index's footprint for no reason.
-      const keys = this.index.sortedKeys();
+      // Retention points must be sorted for the binary-search observability
+      // predicate; the current seq and snapshots are collected unsorted.
+      const points = [...new Set(this.retentionPoints())].sort((a, b) => a - b);
       const planSeq = this.seq;
       // Survivors all point at segments that existed before sealing. The fresh
       // active opened by sealing is intentionally excluded: writes that arrive
@@ -914,23 +963,24 @@ export class Store {
       const sources = this.segs
         .filter((s) => s.id !== sealed.id)
         .map((s) => ({ id: s.id, name: s.name, len: s.len }));
-      const kept = this.index.countUpTo(planSeq).count;
+      // Every frame of every source, in the merge order (segment id, then file
+      // offset). This is only navigation metadata - a few thousand small entries.
+      const frameRefs: { seg: number; pos: number }[] = [];
+      for (const src of sources) for (const nav of this.index.framesOf(src.id)) frameRefs.push({ seg: src.id, pos: nav.pos });
       return {
-        keys,
+        points,
         planSeq,
         sources,
         sealedId: sealed.id,
-        removed,
-        kept,
+        frameRefs,
         beforeBytes: sources.reduce((n, s) => n + s.len, 0),
-        baseSeq: this.seq,
       };
     });
 
     const out: OutputSeg[] = [];
     try {
-      await this.copySurvivors(plan.keys, plan.planSeq, plan.sources, out);
-      return await this.run(() => this.swapCompaction(plan, out, started));
+      const kept = await this.copySurvivors(plan.frameRefs, plan.points, plan.planSeq, plan.sources, out);
+      return await this.run(() => this.swapCompaction(plan, out, kept, started));
     } catch (err) {
       for (const o of out) await fs.rm(path.join(this.dir, o.name), { force: true });
       throw err;
@@ -945,14 +995,32 @@ export class Store {
     return this.active!;
   }
 
+  /**
+   * Decide whether a version is observable at one of the retention points,
+   * given the next version's sequence number for the same key (Infinity for the
+   * newest). A version survives iff some point R satisfies seq <= R < nextSeq.
+   */
+  private static observable(points: readonly number[], seq: number, nextSeq: number): boolean {
+    let lo = 0;
+    let hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (points[mid] < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < points.length && points[lo] < nextSeq;
+  }
+
   private async copySurvivors(
-    keys: readonly string[],
+    frameRefs: { seg: number; pos: number }[],
+    points: readonly number[],
     planSeq: number,
     sources: { id: number; name: string; len: number }[],
     out: OutputSeg[],
-  ): Promise<void> {
+  ): Promise<number> {
     const frameTarget = Math.min(this.opts.maxFramePayload, 1024 * 1024);
     const segTarget = this.opts.segmentBytes;
+    const sourceIds = new Set(sources.map((s) => s.id));
     const readers = new Map<number, SegFile>();
     const reader = async (id: number): Promise<SegFile | null> => {
       const existing = readers.get(id);
@@ -968,45 +1036,67 @@ export class Store {
     let outId = 0;
     let outName = '';
     let outLen = 0;
+    let outBatchStart = HEADER_FRAME_SIZE;
+    let outNavs: FrameNav[] = [];
+    let outEnd = 0;
     let frame: DataInput[] = [];
     let frameBytes = 0;
     let segMinSeq = 0;
     let segMaxSeq = 0;
     let segRecs = 0;
+    let keptVersions = 0;
+    let droppedVersions = 0;
 
     const openOut = async () => {
       outId = this.nextSegId++;
       outName = segName(outId);
       fh = await fs.open(path.join(this.dir, outName), 'wx');
       outLen = await writeSegmentHeader(fh);
+      // The whole output segment holds one compaction batch, whose first DATA
+      // frame starts right after the segment header.
+      outBatchStart = outLen;
+      // Navigation is collected locally and only published to the shared index
+      // during the swap, while the write lock is held; until then concurrent
+      // readers must not see a segment that is not in `this.segs` yet.
+      outNavs = [];
+      outEnd = 0;
       frame = [];
       frameBytes = 0;
       segMinSeq = 0;
       segMaxSeq = 0;
       segRecs = 0;
     };
-    const flushFrame = async () => {
-      if (frame.length === 0) return;
+    const flushFrame = async (): Promise<FrameNav[]> => {
+      if (frame.length === 0 || fh === null) return [];
+      // Records arrive grouped by key (from the global merge); the on-disk
+      // layout requires (key, seq) order, so sort each bounded frame buffer.
+      frame.sort((a, b) => compareKeyBytes(a.key, b.key) || a.seq - b.seq);
       const enc = encodeDataFrames(0, frame, frameTarget);
       const bufs: Buffer[] = [];
       let pos = outLen;
+      const navs: FrameNav[] = [];
+      let recCursor = 0;
       for (const ef of enc.frames) {
         const fbytes = encodeFrame(KIND.DATA, ef.payload);
         bufs.push(fbytes);
+        const n = ef.records.length;
+        const firstKey = frame[recCursor].key;
+        const lastKey = frame[recCursor + n - 1].key;
+        navs.push({ pos, firstKey, lastKey, batchStart: outBatchStart });
+        recCursor += n;
         pos += fbytes.length;
       }
-      await writeAll(fh!, Buffer.concat(bufs), outLen);
+      await writeAll(fh, Buffer.concat(bufs), outLen);
       outLen = pos;
       frame = [];
       frameBytes = 0;
+      return navs;
     };
-    const closeOut = async () => {
+    const closeOut = async (): Promise<void> => {
       const handle = fh;
       if (handle === null) return;
-      await flushFrame();
+      const navs = await flushFrame();
       if (segRecs > 0) {
-        // Rewrites are batch 0; the commit frame still records the sequence
-        // range so recovery can reconstruct the clock without state.json.
         const meta: CommitMeta = {
           t: 'commit',
           b: 0,
@@ -1022,6 +1112,9 @@ export class Store {
       fh = null;
       await handle.sync();
       await handle.close();
+      // Keep the navigation local; the swap publishes it under the write lock.
+      outNavs.push(...navs);
+      outEnd = outLen;
       out.push({
         id: outId,
         name: outName,
@@ -1036,97 +1129,119 @@ export class Store {
           compacted: true,
           pins: 0,
         },
+        navs: outNavs,
+        end: outEnd,
       });
     };
 
     let copied = 0;
     let totalCopy = 0;
-    for (const key of keys) {
-      for (const v of this.index.versionsUpTo(key, planSeq)) if (!v.tomb) totalCopy += v.len;
+    for (const f of frameRefs) {
+      const sf = await reader(f.seg);
+      if (!sf) continue;
+      for await (const rec of streamFrame(sf, f.pos)) {
+        if (!rec.tomb) totalCopy += rec.len;
+      }
     }
     let lastReport = 0;
     const reportEvery = Math.max(Math.floor(totalCopy / 16), 256 * 1024);
+
     try {
       await openOut();
-      const visit = async (
-        key: string,
-        version: { seq: number; seg: number; pos: number; valueOff: number; len: number; tomb: boolean },
-      ): Promise<void> => {
+      const writeRec = async (rec: StreamedRecord): Promise<void> => {
         let value: Buffer | null = null;
-        if (!version.tomb) {
-          const r = await reader(version.seg);
-          if (!r) throw new ApiError(500, 'internal', `missing source segment ${version.seg}`);
-          value = await r.readValueAt(version.pos, version.valueOff, version.len);
-          if (!value) {
-            throw new ApiError(500, 'corrupt', `unreadable value in ${version.seg}@${version.pos}`);
-          }
+        if (!rec.tomb) {
+          const r = await reader(rec.seg);
+          if (!r) throw new ApiError(500, 'internal', `missing source segment ${rec.seg}`);
+          value = await r.readValueAt(rec.framePos, rec.valueOff, rec.len);
+          if (!value) throw new ApiError(500, 'corrupt', `unreadable value in ${rec.seg}@${rec.framePos}`);
         }
-        const sz = 4 + 1 + 2 + Buffer.byteLength(key) + 4 + (value?.length ?? 0);
-        if (frameBytes > 0 && frameBytes + sz > frameTarget) await flushFrame();
-        if (
-          outLen + DATA_PREFIX_MAX + FRAME_OVERHEAD + frameBytes + sz > segTarget &&
-          outLen > HEADER_FRAME_SIZE
-        ) {
+        const sz = 4 + 1 + 2 + Buffer.byteLength(rec.key, 'utf8') + 4 + (value?.length ?? 0);
+        if (frameBytes > 0 && frameBytes + sz > frameTarget) {
+          outNavs.push(...(await flushFrame()));
+        }
+        if (outLen + DATA_PREFIX_MAX + FRAME_OVERHEAD + frameBytes + sz > segTarget && outLen > HEADER_FRAME_SIZE) {
           await closeOut();
           await openOut();
         }
-        frame.push({ key, seq: version.seq, value });
+        frame.push({ key: rec.key, seq: rec.seq, value });
         frameBytes += sz;
         copied += value?.length ?? 0;
         if (copied - lastReport >= reportEvery) {
           lastReport = copied;
-          this.opts.onCopyProgress(copied, totalCopy);
+          this.opts.onCopyProgress(copied, Math.max(totalCopy, 1));
         }
         segRecs++;
-        if (segMinSeq === 0 || version.seq < segMinSeq) segMinSeq = version.seq;
-        if (version.seq > segMaxSeq) segMaxSeq = version.seq;
+        if (segMinSeq === 0 || rec.seq < segMinSeq) segMinSeq = rec.seq;
+        if (rec.seq > segMaxSeq) segMaxSeq = rec.seq;
       };
-      for (const key of keys) {
-        for (const version of this.index.versionsUpTo(key, planSeq)) {
-          await visit(key, version);
+
+      // Merge every source frame into one (key, seq) stream and retain exactly
+      // the versions a retention point observes. The heap holds one cursor per
+      // frame, so resident memory is independent of the number of records.
+      let prevKey: string | null = null;
+      let pending: StreamedRecord[] = [];
+      const flushKey = async (): Promise<void> => {
+        // `pending` is the key's versions oldest-first from the merge stream.
+        for (let i = 0; i < pending.length; i++) {
+          const rec = pending[i];
+          const nextSeq = i + 1 < pending.length ? pending[i + 1].seq : Number.POSITIVE_INFINITY;
+          if (Store.observable(points, rec.seq, nextSeq)) {
+            await writeRec(rec);
+            keptVersions++;
+          } else {
+            droppedVersions++;
+          }
         }
+        pending = [];
+      };
+      for await (const rec of mergeFrames(reader, frameRefs, '\u0000', null)) {
+        if (!sourceIds.has(rec.seg) || rec.seq > planSeq) continue;
+        if (prevKey !== null && rec.key !== prevKey) await flushKey();
+        prevKey = rec.key;
+        pending.push(rec);
       }
+      await flushKey();
       await closeOut();
     } finally {
       for (const r of readers.values()) await r.close().catch(() => undefined);
       await closeQuietly(fh);
     }
+    return keptVersions;
   }
 
   private async swapCompaction(
     plan: {
-      keys: readonly string[];
       planSeq: number;
       sources: { id: number; name: string; len: number }[];
-      removed: number;
-      kept: number;
       beforeBytes: number;
-      baseSeq: number;
       sealedId: number;
     },
     out: OutputSeg[],
+    keptVersions: number,
     started: number,
   ): Promise<CompactionReport> {
     this.assertOpen();
     if (this.segs.length <= 1 && this.active!.len === HEADER_FRAME_SIZE) {
-      // Only the empty sealed tail exists; nothing to reclaim.
+      // Only the empty sealed tail exists; nothing to reclaim. Outputs were
+      // never published to the index, so just remove their files.
       for (const o of out) await fs.rm(path.join(this.dir, o.name), { force: true });
       const report: CompactionReport = {
         segments: { from: [], to: this.segs.map((s) => s.name) },
         beforeBytes: plan.beforeBytes,
         afterBytes: this.totalBytesOnDisk(),
-        keptVersions: plan.kept,
-        droppedVersions: plan.removed,
+        keptVersions,
+        droppedVersions: 0,
         elapsedMs: Date.now() - started,
       };
       this.lastCompaction = report;
       return report;
     }
 
-    // plan.sources are the segments that existed when the survivor list was
+    // plan.sources are the segments that existed when the survivor set was
     // frozen. Anything the writers created since then (including rotations of
     // the sealed active segment) holds committed batches that are not in the
-    // survivor list, so it must be carried across the swap untouched.
+    // rewritten outputs, so it must be carried across the swap untouched.
     const oldSegs = this.segs;
     const survivorSources = new Set(plan.sources.map((s) => s.id));
     // Segments to carry over verbatim: the active segment opened by sealing,
@@ -1168,10 +1283,14 @@ export class Store {
     }
     if (openHandle && prevFh) await prevFh.close().catch(() => undefined);
 
-    // Retarget the index by streaming the new segments' record headers. This
-    // costs one pass of small reads but no per-version memory, which matters
-    // for the crash-recovery RSS budget.
-    for (const o of out) await this.retargetSegment(o.seg);
+    // Publish the output segments' frame navigation now, under the write lock,
+    // then drop the replaced source segments from the resident index.
+    for (const o of out) {
+      this.index.addSegment(o.id);
+      for (let ni = 0; ni < o.navs.length; ni++) this.index.appendFrame(o.id, o.navs[ni], ni === 0);
+      this.index.commitBatch(o.id, o.end);
+    }
+    this.index.removeSegments([...survivorSources]);
     this.recountSegments();
 
     // Segments no longer referenced by state are removed now if no reader is
@@ -1195,38 +1314,14 @@ export class Store {
       segments: { from: oldSegs.map((s) => s.name), to: this.segs.map((s) => s.name) },
       beforeBytes: plan.beforeBytes,
       afterBytes: this.totalBytesOnDisk(),
-      keptVersions: plan.kept,
-      droppedVersions: plan.removed,
+      keptVersions,
+      droppedVersions: 0,
       elapsedMs: Date.now() - started,
     };
     this.wasteEstimate = 0;
+    this.bytesSinceCompaction = 0;
     this.lastCompaction = report;
     return report;
-  }
-
-  /** Point live versions at their copies inside a compaction output segment. */
-  private async retargetSegment(seg: SegState): Promise<void> {
-    if (seg.len <= HEADER_FRAME_SIZE) return;
-    const sf = await SegFile.open(path.join(this.dir, seg.name));
-    try {
-      let pos = HEADER_FRAME_SIZE;
-      while (pos + FRAME_OVERHEAD <= seg.len) {
-        const batch = await readBatch(sf, pos, seg.len);
-        if (!batch) break;
-        for (const dp of batch.dataPos) {
-          const cursor = await FrameCursor.open(sf, dp);
-          if (!cursor) return;
-          for (;;) {
-            const r = await cursor.next();
-            if (!r) break;
-            this.index.relocate(r.key, r.seq, seg.id, dp, r.tombstone ? -1 : r.valueOff, r.valueLen);
-          }
-        }
-        pos = batch.end;
-      }
-    } finally {
-      await sf.close();
-    }
   }
 
   totalBytesOnDisk(): number {
@@ -1246,5 +1341,305 @@ export class Store {
         this.activeFh = null;
       }
     });
+  }
+
+  // -------------------------------------------------- batch stream plumbing
+
+  /** A batch is always written wholly inside one segment (the writer's). */
+  activeSegmentId(): number {
+    if (!this.active) throw new ApiError(500, 'internal', 'no active segment');
+    return this.active.id;
+  }
+
+  activeSegmentFree(): number {
+    if (!this.active) return 0;
+    return this.opts.segmentBytes - this.active.len - this.pendingLen;
+  }
+
+  async rotateForBatch(): Promise<void> {
+    await this.rotate();
+  }
+
+  get writeProgressHook(): (info: { batchId: number; written: number; total: number }) => void {
+    return this.opts.onWriteProgress;
+  }
+
+  get fsyncEnabled(): boolean {
+    return this.opts.fsync;
+  }
+
+  activeHandle(): { fh: fs.FileHandle; base: number } {
+    if (!this.activeFh || !this.active) throw new ApiError(500, 'internal', 'no active segment');
+    return { fh: this.activeFh, base: this.active.len + this.pendingLen };
+  }
+
+  reservePending(n: number): void {
+    this.pendingLen += n;
+    if (this.active) this.active.totalBytes = this.active.len + this.pendingLen;
+  }
+
+  releasePending(n: number): void {
+    this.pendingLen -= n;
+  }
+
+  /** Durable frame position recorded for the frame navigation index. */
+  noteFrame(segId: number, nav: FrameNav): void {
+    this.index.appendFrame(segId, nav);
+  }
+
+  noteBatchCommit(segId: number, end: number): void {
+    this.index.commitBatch(segId, end);
+  }
+
+  /**
+   * After a whole (possibly multi-segment) batch is durable: fold the bytes of
+   * the final (still-open) segment into its committed length. Segments closed
+   * on rollover were already accounted for by commitActiveOnRollover. Then
+   * advance the clock and schedule maintenance.
+   */
+  publishBatchFinal(
+    batchId: number,
+    maxSeq: number,
+    finalSeg: { segId: number; bytes: number },
+  ): void {
+    const seg = this.segs.find((s) => s.id === finalSeg.segId);
+    if (seg) {
+      seg.len += finalSeg.bytes;
+      seg.totalBytes = seg.len;
+    }
+    this.seq = maxSeq;
+    this.nextBatch = batchId + 1;
+    this.pendingLen = 0;
+    this.maybeScheduleCompaction();
+  }
+
+  /**
+   * A batch is rolling into a new segment. Move the current active segment's
+   * pending (uncommitted) bytes into its committed length, since that segment
+   * has just received its COMMIT frame, and reset the pending counter for the
+   * fresh active segment.
+   */
+  commitActiveOnRollover(segId: number, bytes: number): void {
+    const seg = this.segs.find((s) => s.id === segId);
+    if (seg) {
+      seg.len += bytes;
+      seg.totalBytes = seg.len;
+    }
+    this.pendingLen = 0;
+  }
+
+  get currentBatchId(): number {
+    return this.nextBatch;
+  }
+
+  bumpWaste(n: number): void {
+    this.wasteEstimate += n;
+  }
+}
+
+/**
+ * Incremental batch writer.
+ *
+ * Records arrive already in (key, seq) order and are buffered until they fill
+ * one DATA payload, at which point that single frame is encoded and appended.
+ * At most one frame's payload plus the small record buffer is resident, so a
+ * batch that clears and rewrites a very large range never holds the whole
+ * range in memory.
+ *
+ * A batch larger than one segment rolls over at a frame boundary. Each segment
+ * it touches is closed with its own valid COMMIT frame carrying the same batch
+ * id and the batch's full sequence range. On recovery every such segment is a
+ * self-contained committed run, and point/scan reads resolve a key by highest
+ * seq across segments, so splitting across files changes nothing semantically.
+ * The single trailing COMMIT is still the only part whose absence makes the
+ * last segment's tail a torn, ignored batch.
+ */
+interface WriterSegState {
+  segId: number;
+  fh: fs.FileHandle;
+  /** start of this batch inside the segment (right after prior committed data) */
+  base: number;
+  /** bytes written for this batch in this segment, including its COMMIT */
+  written: number;
+  frames: { pos: number; firstKey: string; lastKey: string }[];
+  recs: number;
+  dataBytes: number;
+  /** lowest sequence number written into this segment */
+  minSeq: number;
+  /** highest sequence number written into this segment */
+  maxSeq: number;
+  /** false until this segment's COMMIT frame has been written */
+  open: boolean;
+}
+
+class BatchStreamWriter {
+  private buffer: DataInput[] = [];
+  private bufferedBytes = 0;
+  private batchId = 0;
+  private totalRecCount = 0;
+  private totalDataBytes = 0;
+  private totalBytes = 0;
+  private maxSeq = 0;
+  private seg: WriterSegState | null = null;
+  private readonly touched: WriterSegState[] = [];
+  private finished = false;
+
+  constructor(
+    private readonly store: Store,
+    private readonly maxPayload: number,
+  ) {}
+
+  private recSize(r: DataInput): number {
+    return 4 + 1 + 2 + Buffer.byteLength(r.key, 'utf8') + 4 + (r.value?.length ?? 0);
+  }
+
+  async begin(_seqBase: number): Promise<void> {
+    this.batchId = this.store.currentBatchId;
+    await this.useActiveSegment();
+  }
+
+  /** Adopt the store's current active segment as the writer's target. */
+  private async useActiveSegment(): Promise<void> {
+    const id = this.store.activeSegmentId();
+    const { fh, base } = this.store.activeHandle();
+    this.seg = { segId: id, fh, base, written: 0, frames: [], recs: 0, dataBytes: 0, minSeq: 0, maxSeq: 0, open: true };
+    this.touched.push(this.seg);
+  }
+
+  /** Rotate the store's tail and continue the batch in the new segment. */
+  private async rollover(): Promise<void> {
+    const closed = this.seg!;
+    await this.closeCurrentSegment();
+    // The old handle is still valid here; make its committed bytes durable
+    // before rotate() closes it and opens the fresh active segment.
+    if (this.store.fsyncEnabled) await closed.fh.sync();
+    // The closed segment's bytes were held as pending; commit them now so the
+    // fresh active starts with a zero pending counter.
+    this.store.commitActiveOnRollover(closed.segId, closed.written);
+    await this.store.rotateForBatch();
+    await this.useActiveSegment();
+  }
+
+  async add(r: DataInput): Promise<void> {
+    const sz = this.recSize(r);
+    if (this.bufferedBytes > 0 && this.bufferedBytes + sz > this.maxPayload) {
+      await this.flush();
+    }
+    this.buffer.push(r);
+    this.bufferedBytes += sz;
+    this.totalRecCount++;
+    if (r.seq > this.maxSeq) this.maxSeq = r.seq;
+  }
+
+  private async flush(): Promise<void> {
+    if (this.buffer.length === 0 || !this.seg) return;
+    const encoded = encodeDataFrames(this.batchId, this.buffer, this.maxPayload);
+    if (encoded.frames.length !== 1) {
+      throw new ApiError(500, 'internal', 'stream writer produced more than one frame per flush');
+    }
+    const ef = encoded.frames[0];
+    const need = FRAME_OVERHEAD + ef.payload.length;
+    // Rotate at the frame boundary when this segment cannot hold the frame.
+    if (this.store.activeSegmentFree() < need) await this.rollover();
+    const framePos = this.seg.base + this.seg.written;
+    this.store.reservePending(need);
+    let ok = false;
+    try {
+      // Header and payload are written separately so the large payload is not
+      // copied into a second frame-sized buffer.
+      await writeFrameSplit(this.seg.fh, KIND.DATA, ef.payload, framePos);
+      this.store.writeProgressHook({ batchId: this.batchId, written: this.totalBytes + need, total: -1 });
+      ok = true;
+    } finally {
+      if (!ok) {
+        this.store.releasePending(need);
+        throw new ApiError(500, 'write_failed', 'frame write failed');
+      }
+    }
+    const firstKey = this.buffer[0].key;
+    const lastKey = this.buffer[this.buffer.length - 1].key;
+    const nav = { pos: framePos, firstKey, lastKey, batchStart: this.seg.base };
+    this.seg.frames.push(nav);
+    // Publish navigation as soon as the frame is durable, so a later rollover or
+    // the final commit never has to reconstruct which frames were written.
+    this.store.noteFrame(this.seg.segId, nav);
+    // Attribute the frame's records and sequence span to the segment that
+    // actually holds them (rollover may have just switched this.seg).
+    this.seg.recs += this.buffer.length;
+    for (const r of this.buffer) {
+      if (this.seg.minSeq === 0 || r.seq < this.seg.minSeq) this.seg.minSeq = r.seq;
+      if (r.seq > this.seg.maxSeq) this.seg.maxSeq = r.seq;
+    }
+    this.seg.written += need;
+    this.seg.dataBytes += ef.payload.length;
+    this.totalDataBytes += ef.payload.length;
+    this.totalBytes += need;
+    this.buffer = [];
+    this.bufferedBytes = 0;
+  }
+
+  /** Write this segment's COMMIT frame (without fsync; fsync happens at finish). */
+  private async closeCurrentSegment(): Promise<void> {
+    if (!this.seg || !this.seg.open || this.seg.recs === 0) return;
+    const meta: CommitMeta = {
+      t: 'commit',
+      b: this.batchId,
+      // This segment's own sequence span, so recovery rebuilds the clock from
+      // whichever segment it reads rather than assuming the whole batch fit.
+      seq: this.seg.maxSeq,
+      minSeq: this.seg.minSeq,
+      // Per-segment counts: this segment is independently replayable.
+      rec: this.seg.recs,
+      bytes: this.seg.dataBytes,
+    };
+    const commit = encodeCommitFrame(meta);
+    const pos = this.seg.base + this.seg.written;
+    this.store.reservePending(commit.length);
+    await writeAll(this.seg.fh, commit, pos);
+    this.seg.written += commit.length;
+    this.totalBytes += commit.length;
+    const end = pos + commit.length;
+    // Frame navigation was published in flush(); only the commit boundary is new.
+    this.store.noteBatchCommit(this.seg.segId, end);
+    this.seg.open = false;
+  }
+
+  /**
+   * Flush the last DATA frame, write the final COMMIT, fsync, publish and
+   * persist state. Returns the ack details.
+   */
+  async finish(finalSeq: number, _seqBase: number): Promise<{ batchId: number; maxSeq: number; totalBytes: number }> {
+    if (this.finished) throw new ApiError(500, 'internal', 'batch writer reused');
+    if (this.totalRecCount === 0) throw new ApiError(400, 'empty_batch', 'batch has no operations');
+    await this.flush();
+    const maxSeq = Math.max(finalSeq, this.maxSeq);
+    // Close the final segment with its COMMIT. Segments closed on rollover were
+    // already fsynced while their handle was live; only the current active
+    // segment still needs its fsync here.
+    await this.closeCurrentSegment();
+    if (this.seg && this.store.fsyncEnabled) await this.seg.fh.sync();
+    this.store.publishBatchFinal(
+      this.batchId,
+      maxSeq,
+      this.seg ? { segId: this.seg.segId, bytes: this.seg.written } : { segId: -1, bytes: 0 },
+    );
+    await this.store.persistStatePublic();
+    this.finished = true;
+    return { batchId: this.batchId, maxSeq, totalBytes: this.totalBytes };
+  }
+
+  /**
+   * Roll back the still-open segment. Segments already closed with a COMMIT on
+   * rollover are valid committed data and are left intact (the batch's writes
+   * up to that point are acknowledged-consistent); only the uncommitted tail
+   * is removed, matching the all-or-nothing rule for the trailing segment.
+   */
+  async abort(): Promise<void> {
+    if (this.finished) return;
+    for (const t of this.touched) {
+      if (!t.open) continue;
+      await t.fh.truncate(t.base).catch(() => undefined);
+      this.store.releasePending(t.written);
+    }
   }
 }

@@ -1,4 +1,6 @@
 import * as fs from 'node:fs/promises';
+import { frameCrc } from './codec.js';
+import { FRAME_OVERHEAD, type Kind } from './format.js';
 
 /** Write a whole buffer at a position, looping over short writes. */
 export async function writeAll(
@@ -12,6 +14,28 @@ export async function writeAll(
     if (bytesWritten <= 0) throw new Error('short write');
     done += bytesWritten;
   }
+}
+
+/**
+ * Write one frame as its 9-byte header followed by the payload, at `position`,
+ * without first concatenating them. Only the small header is allocated here, so
+ * a large payload is never copied into a second equally large buffer - this
+ * keeps the write-path resident set bounded by one payload. Returns the total
+ * number of bytes written.
+ */
+export async function writeFrameSplit(
+  fh: fs.FileHandle,
+  kind: Kind,
+  payload: Buffer,
+  position: number,
+): Promise<number> {
+  const header = Buffer.allocUnsafe(FRAME_OVERHEAD);
+  header.writeUInt8(kind, 0);
+  header.writeUInt32LE(payload.length, 1);
+  header.writeUInt32LE(frameCrc(kind, payload), 5);
+  await writeAll(fh, header, position);
+  await writeAll(fh, payload, position + FRAME_OVERHEAD);
+  return FRAME_OVERHEAD + payload.length;
 }
 
 /** Read exactly `length` bytes at `position`; returns null on EOF / short read. */

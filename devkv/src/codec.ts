@@ -12,8 +12,13 @@ import {
   type Kind,
 } from './format.js';
 
-/** Maximum DATA payload size. A single larger record still gets its own frame. */
-export const DEFAULT_MAX_FRAME_PAYLOAD = 4 * 1024 * 1024;
+/**
+ * Maximum DATA payload size. A single larger record still gets its own frame.
+ * The batch stream writer holds at most one of these payloads at a time, so it
+ * bounds the write/compaction transient buffer footprint; batches larger than a
+ * segment roll over cleanly at frame boundaries.
+ */
+export const DEFAULT_MAX_FRAME_PAYLOAD = 2 * 1024 * 1024;
 
 const U32_MAX = 0xffffffff;
 const U16_MAX = 0xffff;

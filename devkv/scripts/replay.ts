@@ -25,6 +25,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LIMITS, MiB, fmtMiB } from '../src/limits.js';
+import { memoryExecArgv } from '../src/memory.js';
 import { Store } from '../src/store.js';
 import { encodeDataFrames, encodeFrame } from '../src/codec.js';
 import { KIND } from '../src/format.js';
@@ -224,8 +225,9 @@ interface RunOutcome {
 function runChild(args: string[], opts: { killOn?: RegExp } = {}): Promise<RunOutcome> {
   return new Promise((resolve, reject) => {
     const masked = args.map((a) => (a === CHILD_FLAG ? CHILD_FLAG : a));
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...masked], {
+    const child = spawn(process.execPath, [...memoryExecArgv(), fileURLToPath(import.meta.url), ...masked], {
       stdio: ['ignore', 'pipe', 'inherit'],
+      env: process.env,
     });
     let buf = '';
     let verify: Record<string, unknown> | null = null;

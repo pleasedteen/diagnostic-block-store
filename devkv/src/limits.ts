@@ -3,8 +3,12 @@ export const MiB = 1024 * 1024;
 export const LIMITS = {
   /** total length of every persisted file in the storage directory */
   diskBytes: 384 * MiB,
-  /** peak RSS of the storage process, from start until the post-crash reads finish */
-  rssBytes: 192 * MiB,
+  /**
+   * Peak RSS of the storage process measured from process start through the
+   * first completed readback of the affected keys after recovery (with or
+   * without a torn batch), including finishing compaction.
+   */
+  rssBytes: 128 * MiB,
   /** initial dataset, incompressible */
   initialBytes: 256 * MiB,
   /** size of the hot key slice rewritten four times */

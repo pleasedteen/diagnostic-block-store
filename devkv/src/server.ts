@@ -246,6 +246,26 @@ async function handle(store: Store, req: http.IncomingMessage, res: http.ServerR
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  // Apply the bounded-memory V8 settings by re-execing once when neither the
+  // command line nor NODE_OPTIONS already pins the heap sizes.
+  const { memoryExecArgv } = await import('./memory.js');
+  const extra = memoryExecArgv();
+  if (extra.length > 0 && process.env.DEVKV_REEXECED !== '1') {
+    const { spawn } = await import('node:child_process');
+    const child = spawn(process.execPath, [...extra, ...process.argv.slice(1)], {
+      stdio: 'inherit',
+      env: { ...process.env, DEVKV_REEXECED: '1' },
+    });
+    child.on('exit', (code, signal) => {
+      if (signal) process.kill(process.pid, signal);
+      else process.exit(code ?? 0);
+    });
+  } else {
+    await runServer();
+  }
+}
+
+async function runServer(): Promise<void> {
   const dir = process.env.DEVKV_DIR ?? './data';
   const port = Number(process.env.PORT ?? 7070);
   const host = process.env.HOST ?? '127.0.0.1';

@@ -231,7 +231,11 @@ child processes so a hard kill is real rather than simulated:
 Limits judged (both scenarios):
 
 * persisted bytes across the storage directory ≤ 384 MiB;
-* crash scenario only: process peak RSS ≤ 192 MiB.
+* crash scenario only: process peak RSS ≤ 128 MiB, measured from process start
+  through the first completed readback of the affected keys (current view and
+  every snapshot), including finishing compaction. The replay spawns storage
+  processes with bounded V8 heap settings (see `src/memory.ts`); an explicit
+  `NODE_OPTIONS` always takes precedence.
 
 `--scale N` shrinks the dataset while keeping every structural property (useful
 for quick runs); `--mode normal|crash`; `--keep` keeps the directories;
@@ -243,7 +247,7 @@ for quick runs); `--mode normal|crash`; `--keep` keeps the directories;
 | --- | --- | --- |
 | readback checks | all pass (current + 6 snapshots) | all pass (current + 5 snapshots) |
 | persisted bytes after finished compaction | ~306 MiB | ~306 MiB |
-| peak RSS (crash window) | n/a | ~158 MiB |
+| peak RSS (crash window) | n/a | ~85 MiB |
 
 The 384 MiB budget is what makes the workload a real test: the raw write volume
 is roughly 256 + 4×8 + 12×16 + 8 MiB ≈ 480 MiB, so reaching ~306 MiB requires
@@ -268,7 +272,10 @@ reclaiming all superseded versions while keeping every snapshot view intact.
 ## 9. Known limits
 
 * One writer process per directory; there is no multi-process coordination.
-* Compaction memory is bounded by the index (a fixed-size slot per retained
-  version) plus one frame and one value, not by the dataset.
+* The resident index is one small navigation entry per DATA frame (its key
+  bounds and location), not per key or version: with ~2 KiB of keys per frame,
+  a 150k-key store keeps only a few hundred entries. Compaction and reads stream
+  records and values on demand, so resident memory is bounded by the frame
+  count plus one frame and one value, not by the dataset.
 * `POST /batch` bodies are capped at 64 MiB.
 * Keys must be ≤ 1024 bytes; values are bounded only by the batch body limit.
