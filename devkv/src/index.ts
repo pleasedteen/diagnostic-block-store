@@ -223,6 +223,87 @@ export class KeyIndex {
   }
 
   /**
+   * Partition every key into those whose observable history contains at least
+   * one live (non-tombstone) version and those whose chain is tombstone-only
+   * under `points` (which must include the current seq). Tombstone-only chains
+   * answer "absent" at every retention point and need no on-disk survivor.
+   */
+  partitionByLive(points: readonly number[]): { live: string[]; tombOnly: string[] } {
+    const pts = [...new Set(points)].sort((a, b) => a - b);
+    const live: string[] = [];
+    const tombOnly: string[] = [];
+    for (const [key, head] of this.heads) {
+      let hasValue = false;
+      let cur = head;
+      while (cur !== NIL) {
+        const nxt = this.next[cur];
+        const nextSeq = nxt === NIL ? Infinity : this.seq[nxt];
+        if (this.observableAt(pts, this.seq[cur], nextSeq) && this.tomb[cur] === 0) {
+          hasValue = true;
+          break;
+        }
+        cur = nxt;
+      }
+      (hasValue ? live : tombOnly).push(key);
+    }
+    live.sort(compareKeyBytes);
+    tombOnly.sort(compareKeyBytes);
+    return { live, tombOnly };
+  }
+
+  /** Remove every version of the given keys from the index. */
+  dropKeys(keys: readonly string[]): number {
+    let removed = 0;
+    for (const key of keys) {
+      let cur: number = this.heads.get(key) ?? NIL;
+      if (cur === NIL) continue;
+      while (cur !== NIL) {
+        const nxt: number = this.next[cur];
+        this.release(cur);
+        removed++;
+        cur = nxt;
+      }
+      this.heads.delete(key);
+    }
+    return removed;
+  }
+
+  /**
+   * Total on-disk bytes of the versions observable at some point in `points`
+   * (including the current seq), using the same per-version accounting as
+   * `liveBytesBySegment` (value bytes plus framing, a flat cost for tombstones).
+   */
+  retainedBytes(points: readonly number[]): number {
+    const pts = [...new Set(points)].sort((a, b) => a - b);
+    let bytes = 0;
+    for (const head of this.heads.values()) {
+      let cur = head;
+      while (cur !== NIL) {
+        const nxt = this.next[cur];
+        const nextSeq = nxt === NIL ? Infinity : this.seq[nxt];
+        if (this.observableAt(pts, this.seq[cur], nextSeq)) {
+          bytes += this.tomb[cur] === 1 ? 24 : this.len[cur] + 48;
+        }
+        cur = nxt;
+      }
+    }
+    return bytes;
+  }
+
+  /** Bytes accounted by every version currently in the index. */
+  versionBytesTotal(): number {
+    let bytes = 0;
+    for (const head of this.heads.values()) {
+      let cur = head;
+      while (cur !== NIL) {
+        bytes += this.tomb[cur] === 1 ? 24 : this.len[cur] + 48;
+        cur = this.next[cur];
+      }
+    }
+    return bytes;
+  }
+
+  /**
    * Drop versions no retention point selects. Version i survives iff some point
    * R has seq_i <= R < seq_{i+1}. `points` must include the current seq.
    */
@@ -263,7 +344,10 @@ export class KeyIndex {
   }
 
   private observableBetween(seq: number, nextSeq: number): boolean {
-    const pts = this.points;
+    return this.observableAt(this.points, seq, nextSeq);
+  }
+
+  private observableAt(pts: readonly number[], seq: number, nextSeq: number): boolean {
     let lo = 0;
     let hi = pts.length;
     while (lo < hi) {

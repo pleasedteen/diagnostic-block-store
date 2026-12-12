@@ -320,6 +320,14 @@ export class Store {
     }
 
     this.seq = maxSeq;
+    // The waste hint is not persisted: a process that died while compacting
+    // leaves its garbage on disk and in the replayed (still unpruned) index.
+    // Measure it before pruning, because pruning drops exactly those versions
+    // whose bytes justify finishing the interrupted maintenance after reopen.
+    this.wasteEstimate = Math.max(
+      0,
+      this.index.versionBytesTotal() - this.index.retainedBytes(this.retentionPointsWith(maxSeq)),
+    );
     // Replay keeps every version, because the current sequence number is only
     // known once the whole log is read. Prune once here, now that all retention
     // points (snapshots plus the current view) are known. Versions are fixed
@@ -344,6 +352,8 @@ export class Store {
     }
     await this.removeUnreferenced(byId);
     await this.persistState();
+    // Finish any maintenance a previous process was killed before completing.
+    this.maybeScheduleCompaction();
   }
 
   private async openActive(seg: SegState): Promise<void> {
@@ -631,8 +641,16 @@ export class Store {
     }
     const seqBase = this.seq;
     let nextSeq = seqBase;
+    // A tombstone for a key this same batch also puts can never be observed by
+    // any read or snapshot (the put's higher seq always wins at every future
+    // retention point), so skip writing it entirely. The range clear still
+    // counts the key as deleted for the acknowledgement.
+    const putKeys = new Set(writeInputs.map((w) => w.key));
     const clearInputs: DataInput[] = [];
-    for (const k of tombKeys) clearInputs.push({ key: k, seq: 0, value: null });
+    for (const k of tombKeys) {
+      if (putKeys.has(k)) continue;
+      clearInputs.push({ key: k, seq: 0, value: null });
+    }
     for (const d of clearInputs) d.seq = ++nextSeq;
     for (const d of writeInputs) d.seq = ++nextSeq;
     const all = [...clearInputs, ...writeInputs];
@@ -794,6 +812,12 @@ export class Store {
         this.snapshots.set(name, saved);
         throw err;
       }
+      // Retention just changed: versions that were kept solely for this
+      // snapshot may now be garbage. Re-account them and run maintenance if the
+      // default threshold is crossed. Dropping one of several snapshots changes
+      // nothing observable, so it naturally schedules nothing.
+      this.recomputeWasteEstimate();
+      this.maybeScheduleCompaction();
     });
   }
 
@@ -863,6 +887,19 @@ export class Store {
     return this.wasteEstimate;
   }
 
+  /**
+   * Recompute the reclaimable-byte hint from the index instead of the running
+   * counters. Needed when the retention set itself changes (a snapshot is
+   * dropped) and after a compaction swap, where versions can become
+   * unobservable without touching the counters. Only versions no retention
+   * point selects count as waste; fixed frame overhead is never garbage on its
+   * own, so dropping one of several snapshots schedules nothing.
+   */
+  private recomputeWasteEstimate(): void {
+    const retained = this.index.retainedBytes(this.retentionPoints());
+    this.wasteEstimate = Math.max(0, this.index.versionBytesTotal() - retained);
+  }
+
   async compact(): Promise<CompactionReport> {
     if (this.compacting) {
       await this.currentCompaction;
@@ -903,10 +940,16 @@ export class Store {
       const sealed = await this.sealActive();
       const points = this.retentionPoints();
       const removed = this.index.prune(points);
+      // Keys whose observable history contains only tombstones answer "absent"
+      // at every retention point. They need no bytes on disk: dropping the
+      // whole chain is invisible to every read and snapshot. A key that later
+      // gets a put again grows a fresh chain in the active segment.
+      const { live, tombOnly } = this.index.partitionByLive(points);
+      const elided = this.index.dropKeys(tombOnly);
       // Freeze only the sorted key list; each key's (small) version chain is
       // read when its turn comes in the copy phase. Materializing every
       // survivor up front would double the index's footprint for no reason.
-      const keys = this.index.sortedKeys();
+      const keys = live;
       const planSeq = this.seq;
       // Survivors all point at segments that existed before sealing. The fresh
       // active opened by sealing is intentionally excluded: writes that arrive
@@ -920,7 +963,8 @@ export class Store {
         planSeq,
         sources,
         sealedId: sealed.id,
-        removed,
+        removed: removed + elided,
+        elided,
         kept,
         beforeBytes: sources.reduce((n, s) => n + s.len, 0),
         baseSeq: this.seq,
@@ -951,7 +995,10 @@ export class Store {
     sources: { id: number; name: string; len: number }[],
     out: OutputSeg[],
   ): Promise<void> {
-    const frameTarget = Math.min(this.opts.maxFramePayload, 1024 * 1024);
+    // Larger frames pay the fixed per-frame key-bounds prefix less often, which
+    // matters when keys are long and the on-disk budget is tight; still bounded
+    // by the configured maxFramePayload so memory stays capped.
+    const frameTarget = this.opts.maxFramePayload;
     const segTarget = this.opts.segmentBytes;
     const readers = new Map<number, SegFile>();
     const reader = async (id: number): Promise<SegFile | null> => {
@@ -1199,7 +1246,9 @@ export class Store {
       droppedVersions: plan.removed,
       elapsedMs: Date.now() - started,
     };
-    this.wasteEstimate = 0;
+    // Recompute instead of zeroing: the carried-over active segment and any
+    // versions superseded while the copy was running still hold real garbage.
+    this.recomputeWasteEstimate();
     this.lastCompaction = report;
     return report;
   }

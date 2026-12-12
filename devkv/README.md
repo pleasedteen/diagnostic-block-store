@@ -29,7 +29,9 @@ npm run serve               # HTTP API on 127.0.0.1:7070, data in ./data
 | Write ack means durable | The API responds only after the batch bytes and a state update are fsynced (with `fsync` enabled, the default). |
 | Same batch may clear a range and re-write part of it | Operations get increasing sequence numbers in batch order (clears, then deletes, then puts). The later put wins for the same key. |
 | Named snapshots keep their creation view | A snapshot is a retention point (a sequence number). The index keeps every version visible at some retention point, so snapshots never copy data and compaction cannot change them. |
-| Background cleanup reclaims what neither the current view nor any snapshot can see | Compaction rewrites exactly the versions some retention point observes, then atomically swaps the live file set. Everything else is dropped. |
+| Deleting a snapshot reclaims what it alone retained | Dropping a snapshot recomputes the reclaimable bytes; when the last retention point for enough old versions disappears, the same background rule as write-driven garbage triggers compaction. Dropping one of several retaining snapshots changes no version's observability and schedules nothing. |
+| Background cleanup reclaims what neither the current view nor any snapshot can see | Compaction rewrites exactly the versions some retention point observes, then atomically swaps the live file set. Everything else is dropped, including keys whose whole observable history is tombstones (they read "absent" at every retention point). |
+| Maintenance survives a hard kill | Recovery replays the log, recomputes the reclaimable bytes from the index, deletes interrupted-compaction residue, and re-schedules the deferred compaction automatically — no explicit `compact()` call needed. |
 | Clients keep working during cleanup | Compaction is seal → copy (no lock) → swap (short lock). Reads and writes run throughout; the tail segment is carried across the swap. |
 | Crash during cleanup loses nothing acknowledged | Each step publishes by atomically replacing `state.json`. Before it, only unreferenced files exist (deleted on recovery); after it, the complete output set is live. |
 | A partially persisted, unacknowledged batch leaves no trace | Its frames have no COMMIT frame, so readers never see them and recovery truncates them. A torn frame fails CRC and looks like EOF. |
@@ -130,6 +132,16 @@ always carried across, so no acknowledged batch is ever dropped.
 
 Snapshots are unaffected: versions they observe are copied verbatim, and their
 sequence numbers are in `state.json`.
+
+A key whose observable history contains only tombstones is elided entirely: no
+retention point can ever read a value for it, so it occupies no bytes in the
+output. If the key is put again later it grows a fresh chain in the active
+segment. Likewise, a range-clear tombstone for a key that the same batch also
+puts is never written — the put's higher sequence number makes it unobservable.
+
+Compaction DATA frames use the full configured `maxFramePayload` (rather than a
+fixed 1 MiB cap) so the fixed per-frame key-bounds prefix is paid less often;
+memory stays bounded by that payload plus one value at a time.
 
 ---
 
@@ -263,7 +275,31 @@ reclaiming all superseded versions while keeping every snapshot view intact.
 * tail rotation during compaction;
 * reads in flight across the compaction swap (file pinning);
 * automatic background maintenance;
-* the HTTP surface end to end.
+* the HTTP surface end to end;
+* the snapshot-retention scenario (`test/accept.test.ts`, `test/kill.test.ts`).
+
+### Snapshot-retention scenario
+
+A separate, fixed-shape acceptance workload (see `test/audit-scenario.ts`):
+
+* 65,536 devices with 256-byte keys and 512-byte values;
+* two temporary snapshots retain the initial view. Deleting one triggers no
+  maintenance while the other still retains everything; deleting the last one
+  crosses the default threshold and starts background compaction;
+* a 61,440-device range clear is retained by the surviving snapshot until it is
+  dropped, while an `audit` snapshot keeps exactly the earliest 4,096 devices;
+* while compaction runs, one batch clears those 4,096 and re-puts the first
+  2,048 (half).
+
+Two paths are asserted, both within 15 seconds of the writes stopping / the
+process restarting, with the whole storage directory at or below 6 MiB:
+
+* **stop-write** (`accept.test.ts`) — the store settles on its own;
+* **hard-kill** (`kill.test.ts`, via the `audit-driver.ts` child process) — the
+  storage process is `SIGKILL`ed mid-copy with orphan outputs on disk and a torn
+  unacknowledged tail; a fresh process recovers, removes the residue and torn
+  batch, automatically finishes compaction, and preserves the `audit` snapshot.
+
 
 ## 9. Known limits
 
